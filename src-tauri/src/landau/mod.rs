@@ -12,6 +12,7 @@ use crate::errors::{BridgeError, Result};
 
 #[cfg(test)]
 pub mod fake;
+pub mod receipts;
 #[cfg(test)]
 pub mod stub;
 pub mod writer;
@@ -161,9 +162,11 @@ impl AttachBody {
     }
 }
 
+/// A `PATCH` body. **Cost only** since plan 140: a quantity never travels here — it moves a row
+/// relatively through [`receipts`], so a sale or a receipt landing between the read and the write
+/// is never erased ([decision 196](f)). The compiler is the guarantee: no `inventory` field exists.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PatchBody {
-    pub inventory: Option<i64>,
     pub cost: Option<i64>,
 }
 
@@ -171,9 +174,6 @@ impl PatchBody {
     /// Never `price` — a PATCHed price is stamped MANUAL and Landau's rules skip the row for good.
     pub fn to_json(&self) -> Value {
         let mut v = serde_json::Map::new();
-        if let Some(i) = self.inventory {
-            v.insert("inventory".into(), json!(i));
-        }
         if let Some(c) = self.cost {
             v.insert("cost".into(), json!(c));
         }
@@ -678,6 +678,27 @@ pub mod fixture {
         client.patch(id, body).await.result
     }
 
+    /// An absolute count, for a fixture or clean-up only — the path a seller's hand edit takes.
+    /// A build a seller runs has no way to send this (plan 140: `PatchBody` carries no inventory).
+    pub async fn set_inventory(
+        client: &LandauClient,
+        id: &str,
+        inventory: i64,
+    ) -> Result<ShelfRow> {
+        let sent = client
+            .write(
+                Method::PATCH,
+                &format!("/career/stocks/{id}"),
+                &json!({"inventory": inventory}),
+            )
+            .await;
+        let v = sent.result?;
+        ShelfRow::from_item(peel(&v)).ok_or_else(|| BridgeError::LandauRejected {
+            status: 200,
+            body: "reply without id".into(),
+        })
+    }
+
     /// A row out of the trash (a staged row an earlier run removed: Landau's index still holds it).
     pub async fn restore(client: &LandauClient, id: &str) -> Result<()> {
         client.restore(id).await.result
@@ -780,20 +801,19 @@ mod tests {
     }
 
     #[test]
-    fn patch_body_never_carries_price() {
-        let v = PatchBody {
-            inventory: Some(5),
-            cost: Some(1200),
-        }
-        .to_json();
+    fn patch_body_never_carries_price_or_inventory() {
+        let v = PatchBody { cost: Some(1200) }.to_json();
         assert!(v.get("price").is_none());
-        assert_eq!(v["inventory"], 5);
-        let v = PatchBody {
-            inventory: None,
-            cost: Some(1200),
-        }
-        .to_json();
-        assert!(v.get("inventory").is_none());
+        assert!(
+            v.get("inventory").is_none(),
+            "plan 140: a quantity never travels in a PATCH"
+        );
+        assert_eq!(v["cost"], 1200);
+        assert!(PatchBody { cost: None }
+            .to_json()
+            .as_object()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

@@ -19,6 +19,18 @@ pub struct LineWithInvoice {
     pub unit_price: i64,
 }
 
+/// One stored invoice line a quantity import transfers as a receipt (plan 140 Q-1): the invoice it
+/// belongs to, its supplier code, the supplier's own line number when the invoice repeats that code,
+/// and the signed units (a return is negative).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptLine {
+    pub invoice_id: i64,
+    pub number: String,
+    pub code: String,
+    pub line: Option<u32>,
+    pub qty: i64,
+}
+
 const UPSERT_INVOICE: &str =
     "INSERT INTO invoices(supplier, number, kind, date_jalali, date_iso, paid, url)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -158,6 +170,66 @@ impl Db {
         })
     }
 
+    /// The stored lines of `code` on the given invoices that the aggregator counted, oldest invoice
+    /// first: what a quantity item sends as one receipt per `(invoice, code)` pair (plan 140 Q-1).
+    /// A line of zero quantity is not aggregated (`aggregate_carrying` skips `qty <= 0`) and gets
+    /// no receipt — the server refuses a 0 receipt without a cost. A code carried on several
+    /// counted lines of one invoice is split per line, each carrying the supplier's own line number
+    /// — those lines are separate transfers and must not share a key. A return is negative.
+    pub fn receipt_lines(&self, invoice_ids: &[i64], code: &str) -> Result<Vec<ReceiptLine>> {
+        if invoice_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with(|c| {
+            let marks = vec!["?"; invoice_ids.len()].join(", ");
+            let mut st = c.prepare(&format!(
+                "SELECT i.id, i.number, l.code, l.line_no, l.qty, i.kind
+                 FROM invoice_lines l JOIN invoices i ON i.id = l.invoice_id
+                 WHERE i.id IN ({marks}) AND l.code = ?{} AND l.qty > 0
+                 ORDER BY i.date_jalali, i.id, l.line_no",
+                invoice_ids.len() + 1
+            ))?;
+            let mut params: Vec<rusqlite::types::Value> = invoice_ids
+                .iter()
+                .map(|id| rusqlite::types::Value::Integer(*id))
+                .collect();
+            params.push(rusqlite::types::Value::Text(code.to_string()));
+            let rows: Vec<(i64, String, String, u32, i64, String)> = st
+                .query_map(rusqlite::params_from_iter(params), |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut per_invoice: std::collections::HashMap<(i64, String), usize> =
+                std::collections::HashMap::new();
+            for (invoice, _, code, _, _, _) in &rows {
+                *per_invoice.entry((*invoice, code.clone())).or_default() += 1;
+            }
+            Ok(rows
+                .into_iter()
+                .map(
+                    |(invoice_id, number, code, line_no, qty, kind)| ReceiptLine {
+                        invoice_id,
+                        number,
+                        line: (per_invoice[&(invoice_id, code.clone())] > 1).then_some(line_no),
+                        qty: if InvoiceKind::parse(&kind) == Some(InvoiceKind::Return) {
+                            -qty
+                        } else {
+                            qty
+                        },
+                        code,
+                    },
+                )
+                .collect())
+        })
+    }
+
     /// Every `(invoice_id, code)` pair already transferred, ever — the per-line transfer guard.
     pub fn imported_lines(&self) -> Result<std::collections::HashSet<(i64, String)>> {
         self.with(|c| {
@@ -182,11 +254,12 @@ impl Db {
         })
     }
 
-    /// One transfer per `(invoice, code)` pair, ever (`INSERT OR IGNORE`; idempotent).
+    /// One transfer per `(invoice, code)` pair, ever (`INSERT OR IGNORE`; idempotent). The write
+    /// that lands it is the receipt now — `applied_by` records that (plan 140 Q-2).
     pub fn mark_lines_imported(&self, lines: &[(i64, String)], job_id: i64) -> Result<()> {
         self.with(|c| {
             let mut st = c.prepare(
-                "INSERT OR IGNORE INTO invoice_imports(invoice_id, code, job_id) VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO invoice_imports(invoice_id, code, job_id, applied_by) VALUES (?1, ?2, ?3, 'receipt')",
             )?;
             for (invoice_id, code) in lines {
                 st.execute(params![invoice_id, code, job_id])?;

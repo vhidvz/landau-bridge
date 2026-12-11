@@ -26,6 +26,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0007_cost_before.sql"),
     include_str!("migrations/0008_renamed_codes.sql"),
     include_str!("migrations/0009_unit_counts.sql"),
+    include_str!("migrations/0010_receipts.sql"),
 ];
 
 /// The schema this build writes: one version per migration.
@@ -34,6 +35,10 @@ pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 /// The settings key the first migration of a launch writes: the schema the install was at before it
 /// (plan 130 task 14). The lowest value is kept, and the start-up's notice consumes it.
 pub const UPGRADED_FROM_SCHEMA: &str = "upgraded_from_schema";
+
+/// The settings key the receipt migration (plan 140, Q-2) writes: how many invoice lines imported
+/// before this build were marked `overwrite`, and when. Written once, by the first open.
+pub const RECEIPT_MARKING: &str = "receipt_marking";
 
 #[derive(Clone)]
 pub struct Db {
@@ -133,7 +138,50 @@ impl Db {
             }
             Ok(())
         })?;
-        self.backfill_name_keys()
+        self.backfill_name_keys()?;
+        let marked = self.mark_overwrite_imports()?;
+        if marked > 0 {
+            tracing::info!(
+                lines = marked,
+                "invoice lines imported before receipts marked overwrite"
+            );
+        }
+        Ok(())
+    }
+
+    /// Plan 140 Q-2: every invoice line a build before this plan transferred was applied by an
+    /// absolute overwrite. Mark those rows `overwrite` once, so the receipt path can never send one
+    /// of them as a receipt (the planner already skips every `invoice_imports` row; this is the
+    /// record and the migration test's evidence). Idempotent: only `NULL` rows are touched.
+    pub fn mark_overwrite_imports(&self) -> Result<usize> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let marked = tx.execute(
+                "UPDATE invoice_imports SET applied_by = 'overwrite' WHERE applied_by IS NULL",
+                [],
+            )?;
+            if marked > 0 {
+                tx.execute(
+                    "INSERT INTO settings(key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![RECEIPT_MARKING, format!("{marked}@{}", now())],
+                )?;
+            }
+            tx.commit()?;
+            Ok(marked)
+        })
+    }
+
+    /// Whether plan 140 Q-2's marking has run: no imported line is left unmarked. A quantity
+    /// import refuses to start otherwise, so a line applied by overwrite can never become a receipt.
+    pub fn receipt_marking_done(&self) -> Result<bool> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM invoice_imports WHERE applied_by IS NULL)",
+                [],
+                |r| r.get(0),
+            )
+        })
     }
 
     /// Migration 0002 renamed the code-keyed `matches` to `matches_old`; move its rows under their
@@ -1154,5 +1202,74 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// Plan 140 Q-2: an invoice line transferred by a build before this plan is marked `overwrite`
+    /// once — never sent as a receipt — and the marking is idempotent and recorded.
+    #[test]
+    fn an_old_import_is_marked_overwrite_once_and_never_becomes_a_receipt() {
+        let db = Db::in_memory().unwrap();
+        let inv = db
+            .upsert_invoice(
+                "barezpakhsh",
+                &header("9001", InvoiceKind::Sale, "1404/08/18", true),
+            )
+            .unwrap();
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO invoice_imports(invoice_id, code, job_id, applied_by) VALUES (?1, 'C1', 1, NULL)",
+                [inv],
+            )
+        })
+        .unwrap();
+        assert!(
+            !db.receipt_marking_done().unwrap(),
+            "a line with no label is not yet migrated"
+        );
+        assert_eq!(db.mark_overwrite_imports().unwrap(), 1);
+        assert!(db.receipt_marking_done().unwrap());
+        assert_eq!(
+            db.mark_overwrite_imports().unwrap(),
+            0,
+            "idempotent: nothing left unmarked"
+        );
+        let label: String = db
+            .with(|c| {
+                c.query_row(
+                    "SELECT applied_by FROM invoice_imports WHERE invoice_id = ?1 AND code = 'C1'",
+                    [inv],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(label, "overwrite");
+        let recorded = db.setting(RECEIPT_MARKING).unwrap().unwrap_or_default();
+        assert!(recorded.starts_with("1@"), "{recorded}");
+        // the planner's guard still sees it as transferred: the line is never aggregated again,
+        // so it can never be sent as a receipt either
+        assert!(db.imported_lines().unwrap().contains(&(inv, "C1".into())));
+    }
+
+    /// A line this build transfers is marked `receipt` when its intent lands.
+    #[test]
+    fn a_landed_receipt_marks_its_line_as_receipt() {
+        let db = Db::in_memory().unwrap();
+        let inv = db
+            .upsert_invoice(
+                "barezpakhsh",
+                &header("9002", InvoiceKind::Sale, "1404/08/18", true),
+            )
+            .unwrap();
+        db.mark_lines_imported(&[(inv, "C1".into())], 7).unwrap();
+        let label: String = db
+            .with(|c| {
+                c.query_row(
+                    "SELECT applied_by FROM invoice_imports WHERE invoice_id = ?1 AND code = 'C1'",
+                    [inv],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(label, "receipt");
     }
 }

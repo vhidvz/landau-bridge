@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::db::invoices::LineWithInvoice;
+use crate::db::invoices::{LineWithInvoice, ReceiptLine};
 use crate::domain::{ImportMode, InvoiceKind};
 use crate::landau::ShelfRow;
 
@@ -145,13 +145,74 @@ pub fn aggregate_carrying(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteAction {
     Attach {
+        /// The opening count an attach states. Zero since plan 140: the units travel as receipts.
         inventory: i64,
     },
-    Patch {
-        stock_id: String,
-        inventory: Option<i64>,
+    /// A zero-mode import (or a 409 re-plan): the cost only, never an inventory (plan 140 Q-3).
+    Patch { stock_id: String, qty_before: i64 },
+    /// A quantity-mode import: no absolute count, a receipt per invoice line (plan 140).
+    Receipts {
+        stock_id: Option<String>,
         qty_before: i64,
     },
+}
+
+/// One receipt a quantity item sends (plan 140 Q-1): the transfer key and the signed units of one
+/// supplier invoice line. The key is stable across retries and re-runs of the same invoice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedReceipt {
+    pub key: String,
+    pub invoice_id: i64,
+    /// The supplier's invoice number, as stored (the key holds its normalized form).
+    pub number: String,
+    /// The supplier's own code for the part on that line.
+    pub code: String,
+    /// The supplier's line number, only when this invoice carries the code on several lines.
+    pub line: Option<String>,
+    /// Signed units: a sale positive, a return negative.
+    pub qty: i64,
+}
+
+/// One receipt per stored invoice line (plan 140 Q-1, Q-4): the key is
+/// `<supplier>:<invoice>:<code>[:<line>]`, Landau-normalized, and never carries a quantity — a
+/// re-run of one invoice derives the same keys, and a corrected invoice only adds keys for its own
+/// lines. A line whose key cannot be built (an empty part, a `:` inside one) refuses the item.
+pub fn plan_receipts(
+    supplier: &str,
+    lines: &[ReceiptLine],
+) -> crate::errors::Result<Vec<PlannedReceipt>> {
+    let mut planned = Vec::with_capacity(lines.len());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for l in lines {
+        let line = l.line.map(|n| n.to_string());
+        let Some(key) =
+            crate::landau::receipts::receipt_key(supplier, &l.number, &l.code, line.as_deref())
+        else {
+            return Err(crate::errors::BridgeError::Other(format!(
+                "کلید رسید برای فاکتور {number} و کد {code} ساخته نشد؛ شمارهٔ فاکتور یا کد کالا ناشناخته است.",
+                number = l.number,
+                code = l.code
+            )));
+        };
+        // Plan 140's review (M-1): two invoice rows that share a supplier number and code (a sale
+        // and its return under one number) are two transfers but one key — a second send under it
+        // is an `idempotency_conflict`, and settling it by the record would report the item done
+        // while its return never moved. Refuse the item instead of sending one of them wrongly.
+        if !seen.insert(key.clone()) {
+            return Err(crate::errors::BridgeError::Other(format!(
+                "کلید رسید «{key}» از دو ردیف فاکتور جدا ساخته شد؛ یک شمارهٔ فاکتور و کد کالا دو انتقال جدا نیست. این ردیف منتقل نشد؛ برای اصلاح، در لاندا رسید جبرانی ثبت کنید.",
+            )));
+        }
+        planned.push(PlannedReceipt {
+            key,
+            invoice_id: l.invoice_id,
+            number: l.number.clone(),
+            code: l.code.clone(),
+            line,
+            qty: l.qty,
+        });
+    }
+    Ok(planned)
 }
 
 /// The index of the row for `(product, NEW, authenticity)` — the whole unique tuple, never a
@@ -174,32 +235,22 @@ pub fn find_row<'a>(
     find_row_index(shelf, product_id, authenticity).map(|i| &shelf[i])
 }
 
-/// The shelf inventory after adding a signed `qty` to `before`: never below zero (Landau rejects
-/// a negative inventory, and a return the shelf never received is not a debt).
-pub fn floored(before: i64, qty: i64) -> i64 {
-    (before + qty).max(0)
-}
-
-/// How far the floor bit: the part of a negative `qty` that `before` could not absorb (0 when
-/// nothing was clamped). Reported as a `NegativeQuantity` warning by the write phase.
-pub fn shortfall(before: i64, qty: i64) -> i64 {
-    (-(before + qty)).max(0)
-}
-
-pub fn plan_write(existing: Option<&ShelfRow>, qty: i64, mode: ImportMode) -> WriteAction {
-    match existing {
-        Some(row) => WriteAction::Patch {
-            stock_id: row.id.clone(),
-            inventory: (mode == ImportMode::Quantity).then_some(floored(row.inventory, qty)),
+/// What a quantity import plans onto a row: a receipt per invoice line, relative to what the row
+/// holds; a zero import plans a cost-only patch; a missing row is attached empty first. The bridge
+/// never computes the resulting count for a quantity transfer — Landau does, under its own lock
+/// (plan 140; decision 196(b)).
+pub fn plan_write(existing: Option<&ShelfRow>, mode: ImportMode) -> WriteAction {
+    match (existing, mode) {
+        (Some(row), ImportMode::Quantity) => WriteAction::Receipts {
+            stock_id: Some(row.id.clone()),
             qty_before: row.inventory,
         },
-        None => WriteAction::Attach {
-            inventory: if mode == ImportMode::Quantity {
-                floored(0, qty)
-            } else {
-                0
-            },
+        (None, ImportMode::Quantity) => WriteAction::Attach { inventory: 0 },
+        (Some(row), ImportMode::Zero) => WriteAction::Patch {
+            stock_id: row.id.clone(),
+            qty_before: row.inventory,
         },
+        (None, ImportMode::Zero) => WriteAction::Attach { inventory: 0 },
     }
 }
 
@@ -370,43 +421,117 @@ mod tests {
         assert_eq!(agg.items[0].invoice_ids, vec![1, 2]);
     }
 
+    /// Plan 140 Q-4: the bridge never computes a resulting count for a quantity transfer — a
+    /// negative line is a signed receipt, floored by Landau, which reports the shortfall.
     #[test]
-    fn a_negative_transfer_subtracts_from_the_shelf_and_floors_at_zero() {
+    fn a_quantity_transfer_plans_receipts_and_never_a_count() {
         let five = row("s1", "p1", Some("ORIGINAL"), 5);
         assert_eq!(
-            plan_write(Some(&five), -2, ImportMode::Quantity),
-            WriteAction::Patch {
-                stock_id: "s1".into(),
-                inventory: Some(3),
+            plan_write(Some(&five), ImportMode::Quantity),
+            WriteAction::Receipts {
+                stock_id: Some("s1".into()),
                 qty_before: 5
             }
         );
-        assert_eq!(shortfall(5, -2), 0);
-        let one = row("s1", "p1", Some("ORIGINAL"), 1);
         assert_eq!(
-            plan_write(Some(&one), -2, ImportMode::Quantity),
-            WriteAction::Patch {
-                stock_id: "s1".into(),
-                inventory: Some(0),
-                qty_before: 1
-            }
-        );
-        assert_eq!(shortfall(1, -2), 1, "one unit the shelf never held");
-        assert_eq!(
-            plan_write(None, -2, ImportMode::Quantity),
+            plan_write(None, ImportMode::Quantity),
             WriteAction::Attach { inventory: 0 },
-            "a missing row is attached empty, never negative"
+            "a missing row is attached empty; the receipts carry the units"
         );
-        assert_eq!(shortfall(0, -2), 2);
         assert_eq!(
-            plan_write(Some(&one), -2, ImportMode::Zero),
+            plan_write(Some(&five), ImportMode::Zero),
             WriteAction::Patch {
                 stock_id: "s1".into(),
-                inventory: None,
-                qty_before: 1
+                qty_before: 5
             },
-            "zero mode never touches inventory"
+            "zero mode sets the cost only"
         );
+        assert_eq!(
+            plan_write(None, ImportMode::Zero),
+            WriteAction::Attach { inventory: 0 }
+        );
+    }
+
+    /// Plan 140 Q-1: one key per stored invoice line, `supplier:invoice:code[:line]`, normalized
+    /// the way Landau normalizes it; a re-run derives the same keys, a corrected invoice only adds
+    /// its own lines' keys.
+    #[test]
+    fn receipts_are_keyed_per_invoice_line_and_stable_across_runs() {
+        let line = |invoice_id: i64, number: &str, code: &str, line: Option<u32>, qty: i64| {
+            crate::db::invoices::ReceiptLine {
+                invoice_id,
+                number: number.into(),
+                code: code.into(),
+                line,
+                qty,
+            }
+        };
+        let lines = vec![
+            line(1, "۹۰۰۱", "C1", None, 3),
+            line(2, "9002", "C1", Some(2), -1),
+        ];
+        let first = plan_receipts("barezpakhsh", &lines).unwrap();
+        assert_eq!(
+            first.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            vec!["barezpakhsh:9001:C1", "barezpakhsh:9002:C1:2"]
+        );
+        assert_eq!(first[1].qty, -1, "a return stays signed");
+        let again = plan_receipts("barezpakhsh", &lines).unwrap();
+        assert_eq!(first, again, "a re-run derives the same keys");
+        // a correction adds a new invoice's lines; the old keys are untouched
+        let mut corrected = lines.clone();
+        corrected.push(line(3, "9003", "C1", None, 2));
+        let after = plan_receipts("barezpakhsh", &corrected).unwrap();
+        assert_eq!(&after[..2], &first[..], "only the new line got a new key");
+        assert_eq!(after[2].key, "barezpakhsh:9003:C1");
+    }
+
+    #[test]
+    fn an_unbuildable_key_refuses_the_item() {
+        let lines = vec![crate::db::invoices::ReceiptLine {
+            invoice_id: 1,
+            number: "9:001".into(),
+            code: "C1".into(),
+            line: None,
+            qty: 2,
+        }];
+        assert!(plan_receipts("barezpakhsh", &lines).is_err());
+    }
+
+    /// Plan 140's review (M-1): a sale and its return under one supplier number are two invoice
+    /// rows but one key; sending both would make the second an `idempotency_conflict` settled by
+    /// the first record while the return never moved. The item is refused instead.
+    #[test]
+    fn two_invoice_rows_sharing_a_number_and_code_refuse_the_item() {
+        let line = |invoice_id: i64, qty: i64| crate::db::invoices::ReceiptLine {
+            invoice_id,
+            number: "9001".into(),
+            code: "C1".into(),
+            line: None,
+            qty,
+        };
+        assert!(
+            plan_receipts("barezpakhsh", &[line(1, 3), line(2, -1)]).is_err(),
+            "a sale and its return under one number cannot share a key"
+        );
+        // the same code on several lines of **one** invoice keeps distinct `:<line>` keys
+        let split = vec![
+            crate::db::invoices::ReceiptLine {
+                invoice_id: 1,
+                number: "9001".into(),
+                code: "C1".into(),
+                line: Some(1),
+                qty: 3,
+            },
+            crate::db::invoices::ReceiptLine {
+                invoice_id: 1,
+                number: "9001".into(),
+                code: "C1".into(),
+                line: Some(2),
+                qty: 2,
+            },
+        ];
+        assert_eq!(plan_receipts("barezpakhsh", &split).unwrap().len(), 2);
     }
 
     fn row(id: &str, product: &str, auth: Option<&str>, inventory: i64) -> ShelfRow {
@@ -463,27 +588,25 @@ mod tests {
     fn plan_write_adds_quantities_and_never_touches_inventory_in_zero_mode() {
         let existing = row("s1", "p1", Some("ORIGINAL"), 2);
         assert_eq!(
-            plan_write(Some(&existing), 3, ImportMode::Quantity),
-            WriteAction::Patch {
-                stock_id: "s1".into(),
-                inventory: Some(5),
+            plan_write(Some(&existing), ImportMode::Quantity),
+            WriteAction::Receipts {
+                stock_id: Some("s1".into()),
                 qty_before: 2
             }
         );
         assert_eq!(
-            plan_write(Some(&existing), 0, ImportMode::Zero),
+            plan_write(Some(&existing), ImportMode::Zero),
             WriteAction::Patch {
                 stock_id: "s1".into(),
-                inventory: None,
                 qty_before: 2
             }
         );
         assert_eq!(
-            plan_write(None, 3, ImportMode::Quantity),
-            WriteAction::Attach { inventory: 3 }
+            plan_write(None, ImportMode::Quantity),
+            WriteAction::Attach { inventory: 0 }
         );
         assert_eq!(
-            plan_write(None, 0, ImportMode::Zero),
+            plan_write(None, ImportMode::Zero),
             WriteAction::Attach { inventory: 0 }
         );
     }

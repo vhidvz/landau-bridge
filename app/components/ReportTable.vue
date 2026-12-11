@@ -27,7 +27,7 @@ const qtyDelta = (i: JobItemRow): string | null => {
   const d = after - i.qty_before;
   return `${d > 0 ? '+' : '−'}${faNumber(Math.abs(d))}`;
 };
-const actionLabel: Record<string, string> = { ATTACH: 'افزوده شد', PATCH: 'به‌روزرسانی شد', SKIP: 'بدون تغییر' };
+const actionLabel: Record<string, string> = { ATTACH: 'افزوده شد', RECEIPT: 'رسید ثبت شد', PATCH: 'به‌روزرسانی شد', SKIP: 'بدون تغییر' };
 const error = ref<BridgeError | null>(null);
 const saving = ref(false);
 

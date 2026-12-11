@@ -91,8 +91,10 @@ async fn the_audit_lists_the_staged_incident_row_and_writes_nothing() {
                 .expect("the deck holds the row in its trash")
                 .clone();
             fixture::restore(&client, &removed.id).await.unwrap();
+            fixture::set_inventory(&client, &removed.id, 0)
+                .await
+                .unwrap();
             let patch = PatchBody {
-                inventory: Some(0),
                 cost: Some(5_500_000),
             };
             fixture::patch(&client, &removed.id, &patch).await.unwrap()

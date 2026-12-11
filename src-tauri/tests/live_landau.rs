@@ -97,11 +97,13 @@ async fn memberships_shelf_search_attach_patch_reprice_delete() {
     );
     assert_eq!(row.price_source.as_deref(), Some("RULE"));
 
+    fixture::set_inventory(&landau, &row.id, 4)
+        .await
+        .expect("a fixture's absolute count");
     let patched = fixture::patch(
         &landau,
         &row.id,
         &PatchBody {
-            inventory: Some(4),
             cost: Some(200_000),
         },
     )

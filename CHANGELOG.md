@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Quantities reach Landau as stock receipts, one per supplier invoice line under a stable key, applied at most once. @vhidvz
+- The run report and the audit record every receipt's key and the applied units and shortfall Landau answered. @vhidvz
+
+### Changed
+
+- A quantity import no longer writes an absolute inventory: a missing row is attached empty and the receipts move it. @vhidvz
+- A retry after a lost reply re-reads its key instead of resending under a new one; a landed receipt replays. @vhidvz
+- The first start after the upgrade marks every invoice already imported as applied by overwrite, never as a receipt. @vhidvz
+- A negative line is Landau's own floored receipt and its shortfall, not the bridge's arithmetic; zero-mode stays cost-only. @vhidvz
+
+### Fixed
+
+- The audit counts a receipt's units once, even when a later run replays a failed run's line. @vhidvz
+- A receipt key already carrying another quantity or cost is held for the seller, never reported written. @vhidvz
+- Two supplier codes that normalize to one receipt key hold their group, naming Landau's compensating receipt. @vhidvz
+- A split line whose base key is on record — an invoice reissued in another line shape — is held. @vhidvz
+- The held-writes card names the row a held receipt actually moved, and offers only «روی قفسه هست» for it. @vhidvz
+- A quantity run's summary counts its receipts (`رسید`); an unknown receipt says its key is read. @vhidvz
+
 ## [1.2.0] - 2026-11-10
 
 ### Added

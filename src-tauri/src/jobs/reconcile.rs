@@ -61,6 +61,22 @@ pub fn judge(intent: &IntentRow, now: &RowState) -> Verdict {
     if now.place == place::LIVE && same(now, Some(intent.target_cost), intent.target_inventory) {
         return Verdict::Landed;
     }
+    // A **pure** restore changes no value (plan 140 R-5): landed is the row back on the live shelf
+    // holding what it held in the trash. Without this, a restore whose reply was lost reads as an
+    // external change — the row is no longer where the snapshot said, and its values never moved.
+    // The target clauses keep a restore+patch in **one** intent (zero mode today, quantity mode in
+    // builds before plan 140) from reading as landed when only the restore arrived: its target
+    // cost or count differs from the snapshot's, so it falls to the general branch and is held
+    // until the seller looks, exactly as before plan 140.
+    if intent.verb == "RESTORE"
+        && now.place == place::LIVE
+        && now.cost == intent.snapshot.cost
+        && now.inventory == intent.snapshot.inventory
+        && intent.target_cost == intent.snapshot.cost.unwrap_or(0)
+        && intent.target_inventory == intent.snapshot.inventory
+    {
+        return Verdict::Landed;
+    }
     let snap = &intent.snapshot;
     let untouched = !sets_inventory || now.updated_at == snap.updated_at;
     let unchanged = now.place == snap.place
@@ -118,6 +134,7 @@ pub async fn reconcile_with(
         by_store.entry(i.store.as_str()).or_default().push(i);
     }
     let mut done = 0u32;
+    let mut leave_open: std::collections::HashSet<i64> = std::collections::HashSet::new();
     for (store, intents) in by_store {
         let (live, trash) = match read_store(landau, store).await {
             Ok(rows) => rows,
@@ -135,18 +152,71 @@ pub async fn reconcile_with(
             }
             Err(e) => return Err(e),
         };
-        let mut judged: Vec<(&IntentRow, RowState, Verdict)> = intents
-            .iter()
-            .map(|i| {
-                let now = locate(i, &live, &trash);
-                let verdict = judge(i, &now);
-                (*i, now, verdict)
-            })
-            .collect();
+        let mut judged: Vec<(
+            &IntentRow,
+            RowState,
+            Verdict,
+            Option<crate::landau::receipts::StockReceiptRecord>,
+        )> = Vec::with_capacity(intents.len());
+        for i in intents.iter().copied() {
+            let (now, verdict, found) = match i.receipt_key.as_deref() {
+                // A receipt is settled by its key (plan 140 R-8): a receipt exists exactly when its
+                // stock moved, and a concurrent sale moving the row changes nothing about that. A
+                // record found against **another row** is another install's or a re-pointed
+                // link's application, not this write's: the seller decides (held), rather than a
+                // landed intent crediting this row with units it never took. The record is kept for
+                // the LANDED detail: the audit of a failed item reads its own `applied` units.
+                Some(key) => {
+                    let found = match crate::landau::receipts::get(landau, key, &i.store).await {
+                        Ok(found) => found,
+                        Err(e) if transient(&e) => {
+                            // L-5: one transient gateway error must not fail the whole job; this
+                            // intent and its lines stay held for the next run.
+                            ctx.warn(
+                                "PREFLIGHT",
+                                e.kind(),
+                                &format!(
+                                    "رسیدِ نوشتنِ عملیات #{} خوانده نشد؛ این نوشتن باز می‌ماند تا اجرای بعدی.",
+                                    i.job_id
+                                ),
+                                Some(json!({"intent": i.id, "receipt_key": key})),
+                            );
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    // Plan 140's fresh review: a record under the key is this transfer only when
+                    // it carries what the intent sent (the writer stores the sent quantity in
+                    // `target_inventory`). A differing record is another transfer under the key
+                    // and is held, never landed — even when the hold that met it could not close
+                    // its own intent.
+                    let sent_qty = i.target_inventory.unwrap_or(i64::MIN);
+                    let sent_cost = (sent_qty > 0).then_some(i.target_cost);
+                    let verdict = match &found {
+                        Some(record)
+                            if i.snapshot.stock_id.as_deref() == Some(record.stock.as_str())
+                                && record.quantity == sent_qty
+                                && record.cost == sent_cost =>
+                        {
+                            Verdict::Landed
+                        }
+                        Some(_) => Verdict::Superseded,
+                        None => Verdict::NotLanded,
+                    };
+                    (RowState::absent(), verdict, found)
+                }
+                None => {
+                    let now = locate(i, &live, &trash);
+                    let verdict = judge(i, &now);
+                    (now, verdict, None)
+                }
+            };
+            judged.push((i, now, verdict, found));
+        }
         let doubtful: Vec<&IntentRow> = judged
             .iter()
-            .filter(|(_, _, v)| *v == Verdict::NotLanded)
-            .map(|(i, _, _)| *i)
+            .filter(|(_, _, v, _)| *v == Verdict::NotLanded)
+            .map(|(i, _, _, _)| *i)
             .collect();
         if !doubtful.is_empty() {
             if let Some(latest) = doubtful.iter().filter_map(|i| last_try(i)).max() {
@@ -155,18 +225,60 @@ pub async fn reconcile_with(
                     tokio::time::sleep(wait).await;
                 }
             }
-            let (live, trash) = read_store(landau, store).await?;
+            // Only the row-judged intents need a second shelf read; a receipt is re-read by key.
+            let (live, trash) = if doubtful.iter().any(|i| i.receipt_key.is_none()) {
+                read_store(landau, store).await?
+            } else {
+                (Vec::new(), Vec::new())
+            };
             for entry in judged
                 .iter_mut()
-                .filter(|(_, _, v)| *v == Verdict::NotLanded)
+                .filter(|(_, _, v, _)| *v == Verdict::NotLanded)
             {
-                let now = locate(entry.0, &live, &trash);
-                entry.2 = judge(entry.0, &now);
-                entry.1 = now;
+                if let Some(key) = entry.0.receipt_key.as_deref() {
+                    match crate::landau::receipts::get(landau, key, &entry.0.store).await {
+                        Ok(found) => {
+                            let sent_qty = entry.0.target_inventory.unwrap_or(i64::MIN);
+                            let sent_cost = (sent_qty > 0).then_some(entry.0.target_cost);
+                            entry.2 = match &found {
+                                Some(record)
+                                    if entry.0.snapshot.stock_id.as_deref()
+                                        == Some(record.stock.as_str())
+                                        && record.quantity == sent_qty
+                                        && record.cost == sent_cost =>
+                                {
+                                    Verdict::Landed
+                                }
+                                Some(_) => Verdict::Superseded,
+                                None => Verdict::NotLanded,
+                            };
+                            entry.3 = found;
+                        }
+                        // L-5: the confirming read never answered — leave the intent open.
+                        Err(e) if transient(&e) => {
+                            leave_open.insert(entry.0.id);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    let now = locate(entry.0, &live, &trash);
+                    entry.2 = judge(entry.0, &now);
+                    entry.1 = now;
+                }
             }
         }
-        for (intent, now, verdict) in judged {
-            settle(ctx, intent, &now, verdict)?;
+        for (intent, now, verdict, found) in judged {
+            if leave_open.contains(&intent.id) {
+                done += 1;
+                ctx.progress(
+                    "PREFLIGHT",
+                    done,
+                    open.len() as u32,
+                    "بررسی نوشتن‌های نیمه‌تمام",
+                );
+                continue;
+            }
+            settle(ctx, intent, &now, verdict, found.as_ref())?;
             done += 1;
             ctx.progress(
                 "PREFLIGHT",
@@ -186,23 +298,55 @@ fn out_of_reach(e: &BridgeError) -> bool {
     )
 }
 
-fn settle(ctx: &JobCtx, intent: &IntentRow, now: &RowState, verdict: Verdict) -> Result<()> {
-    let detail = json!({
+/// A receipt key read that failed before answering (plan 140's review, L-5): the intent is left
+/// open for the next job rather than aborting this one. The writer's `unsettled` guard then holds
+/// that row and its invoice lines, so nothing is planned on a guess.
+fn transient(e: &BridgeError) -> bool {
+    match e {
+        BridgeError::LandauUnreachable(_) => true,
+        BridgeError::LandauRejected { status, .. } => {
+            *status == 408 || *status == 429 || (500..600).contains(status)
+        }
+        _ => false,
+    }
+}
+
+fn settle(
+    ctx: &JobCtx,
+    intent: &IntentRow,
+    now: &RowState,
+    verdict: Verdict,
+    found: Option<&crate::landau::receipts::StockReceiptRecord>,
+) -> Result<()> {
+    let mut detail = json!({
         "intent": intent.id,
         "job": intent.job_id,
         "items": intent.items,
         "row": now,
         "snapshot": intent.snapshot,
         "target": {"inventory": intent.target_inventory, "cost": intent.target_cost},
+        "receipt_key": intent.receipt_key,
         "reconciled_by": ctx.job_id,
         // PI-23: "never landed" rests on reads a lagging mirror can still fool; the next write onto
         // this row or these lines reads the row again before adding anything
         // ([`crate::landau::writer`]). Only a write that transfers invoice lines adds units twice
-        // if it landed late; a cost-only or zero write sets absolute values.
+        // if it landed late; a cost-only or zero write sets absolute values. A receipt is settled
+        // by its permanent key, so no row recheck applies (plan 140 R-8).
         "recheck": verdict == Verdict::NotLanded
+            && intent.receipt_key.is_none()
             && intent.target_inventory.is_some()
             && !intent.lines.is_empty(),
     });
+    if let (Some(record), Some(map)) = (found, detail.as_object_mut()) {
+        // The record's own figures, so a failed item's audit reads what its settled receipt moved
+        // (the writer's own LANDED detail carries the same keys).
+        map.insert("applied".into(), json!(record.applied));
+        map.insert("shortfall".into(), json!(record.shortfall));
+        map.insert("by".into(), json!("key read"));
+        // The row the receipt actually moved (plan 140 review, M-3): a held receipt is on another
+        // row, and the seller's screen names it instead of the absent row this intent targeted.
+        map.insert("receipt_stock".into(), json!(record.stock));
+    }
     let (to, note) = match verdict {
         Verdict::Landed => (
             status::LANDED,
@@ -220,10 +364,17 @@ fn settle(ctx: &JobCtx, intent: &IntentRow, now: &RowState, verdict: Verdict) ->
         ),
         Verdict::Superseded => (
             status::SUPERSEDED,
-            format!(
-                "ردیف قفسه پس از نوشتنِ نیمه‌تمام عملیات #{} بیرون از پل تغییر کرده است؛ تا شما تصمیم نگیرید چیزی روی آن نوشته نمی‌شود.",
-                intent.job_id
-            ),
+            if intent.receipt_key.is_some() {
+                format!(
+                    "رسیدِ نوشتنِ عملیات #{} روی ردیف دیگری از قفسه ثبت شده است (نصب دیگر یا پیوند تغییرکرده)؛ تا شما تصمیم نگیرید چیزی روی این ردیف نوشته نمی‌شود.",
+                    intent.job_id
+                )
+            } else {
+                format!(
+                    "ردیف قفسه پس از نوشتنِ نیمه‌تمام عملیات #{} بیرون از پل تغییر کرده است؛ تا شما تصمیم نگیرید چیزی روی آن نوشته نمی‌شود.",
+                    intent.job_id
+                )
+            },
         ),
     };
     if !ctx.db.close_intent(intent.id, to, &detail)? {
@@ -278,6 +429,7 @@ mod tests {
                 target_cost: cost,
                 items: &[1],
                 lines: &[],
+                receipt_key: None,
             })
             .unwrap();
         db.intent(id).unwrap().unwrap()
@@ -420,6 +572,7 @@ mod tests {
             target_cost: 1_000,
             items: &[item],
             lines: &[(invoice, "C1".into())],
+            receipt_key: None,
         })
         .unwrap()
     }
@@ -615,6 +768,19 @@ mod tests {
         let (url, seen) = stub::serve(move |r| {
             if r.path.contains("deleted=true") {
                 Reply::Status(200, page(&[]))
+            } else if r.method == "POST" && r.path.ends_with("/receipts") {
+                let qty = r.json()["quantity"].as_i64().unwrap_or(0);
+                Reply::Status(
+                    201,
+                    json!({
+                        "receipt": {"key": r.json()["key"], "stock": "s1", "quantity": qty,
+                                    "applied": qty, "shortfall": 0, "before": 3, "after": 3 + qty},
+                        "stock": {"id": "s1", "product": "p1", "inventory": 3 + qty, "cost": 1_000,
+                                  "price": 1_150, "condition": "NEW", "authenticity": "ORIGINAL"},
+                        "replayed": false,
+                    })
+                    .to_string(),
+                )
             } else if r.method == "PATCH" {
                 Reply::Status(200, row_json("s1", "p1", 5, 1_000))
             } else if r.path.contains("term=") {
@@ -634,6 +800,14 @@ mod tests {
         );
         let w = proven_write(&ctx.db, ctx.job_id, 2);
         let lines = vec![(inv, "C1".to_string())];
+        let receipts = vec![crate::jobs::planner::PlannedReceipt {
+            key: "barezpakhsh:7010:C1".into(),
+            invoice_id: inv,
+            number: "7010".into(),
+            code: "C1".into(),
+            line: None,
+            qty: 2,
+        }];
         let req = crate::landau::writer::ImportWrite {
             store: "store",
             mode: crate::domain::ImportMode::Quantity,
@@ -641,6 +815,7 @@ mod tests {
             min_margin_percent: 15.0,
             term: "قطعه",
             lines: &lines,
+            receipts: &receipts,
         };
         let mut shelf = vec![row("s1", 3, 900)];
         let out = crate::landau::writer::ShelfWriter::new(&client, &ctx.db, "barezpakhsh")
@@ -679,7 +854,12 @@ mod tests {
             written_after_a_late_mirror(row_json("s1", "p1", 3, 900)).await;
         let done = out.unwrap();
         assert_eq!(done.qty_after, Some(5));
-        assert_eq!(stub::writes(&seen).pop().unwrap().json()["inventory"], 5);
+        let write = stub::writes(&seen).pop().unwrap();
+        assert!(write.path.ends_with("/receipts"), "{}", write.path);
+        assert_eq!(write.json()["quantity"], 2, "the receipt carries the units");
+        assert_eq!(write.json()["key"], "barezpakhsh:7010:C1");
+        assert_eq!(done.receipts.len(), 1);
+        assert_eq!(done.receipts[0].applied, 2);
         assert_eq!(
             ctx.db.intent(id).unwrap().unwrap().status,
             status::NOT_LANDED
@@ -726,6 +906,7 @@ mod tests {
                 target_cost: 1_000,
                 items: &[1, 2],
                 lines: &[(inv, "C1".into()), (inv, "C2".into())],
+                receipt_key: None,
             })
             .unwrap();
         let ctx = ctx(db);
@@ -753,6 +934,7 @@ mod tests {
             min_margin_percent: 15.0,
             term: "قطعه",
             lines,
+            receipts: &[],
         };
         let first = proven_write_on(&ctx.db, ctx.job_id, ("قطعه", "C1"), "p1", 1);
         let c1 = vec![(inv, "C1".to_string())];
@@ -796,6 +978,7 @@ mod tests {
                 target_cost: 1_000,
                 items: &[1],
                 lines: &[],
+                receipt_key: None,
             })
             .unwrap();
         let ctx0 = ctx(db);
@@ -901,6 +1084,7 @@ mod tests {
                 target_cost: 1_000,
                 items: &[1],
                 lines: &[(inv, "C1".into())],
+                receipt_key: None,
             })
             .unwrap();
         let ctx = ctx(db);
@@ -910,6 +1094,20 @@ mod tests {
                 Reply::Status(200, page(std::slice::from_ref(&trash_row)))
             }
             "GET" => Reply::Status(200, page(&[])),
+            "POST" if r.path.ends_with("/receipts") => {
+                let qty = r.json()["quantity"].as_i64().unwrap_or(0);
+                Reply::Status(
+                    201,
+                    json!({
+                        "receipt": {"key": r.json()["key"], "stock": "s1", "quantity": qty,
+                                    "applied": qty, "shortfall": 0, "before": 3, "after": 3 + qty},
+                        "stock": {"id": "s1", "product": "p1", "inventory": 3 + qty, "cost": 1_000,
+                                  "price": 1_150, "condition": "NEW", "authenticity": "ORIGINAL"},
+                        "replayed": false,
+                    })
+                    .to_string(),
+                )
+            }
             "POST" if r.path.contains("restore") => {
                 Reply::Status(200, row_json("s1", "p1", 3, 900))
             }
@@ -926,6 +1124,14 @@ mod tests {
         );
         let w = proven_write(&ctx.db, ctx.job_id, 2);
         let lines = vec![(inv, "C1".to_string())];
+        let receipts = vec![crate::jobs::planner::PlannedReceipt {
+            key: "barezpakhsh:7014:C1".into(),
+            invoice_id: inv,
+            number: "7014".into(),
+            code: "C1".into(),
+            line: None,
+            qty: 2,
+        }];
         let req = crate::landau::writer::ImportWrite {
             store: "store",
             mode: crate::domain::ImportMode::Quantity,
@@ -933,6 +1139,7 @@ mod tests {
             min_margin_percent: 15.0,
             term: "قطعه",
             lines: &lines,
+            receipts: &receipts,
         };
         let out = crate::landau::writer::ShelfWriter::new(&client, &ctx.db, "barezpakhsh")
             .import(&w, &req, &mut Vec::new())
@@ -970,6 +1177,7 @@ mod tests {
                 target_cost: 1_000,
                 items: &[1],
                 lines: &[(inv, "C1".into())],
+                receipt_key: None,
             })
             .unwrap();
         let ctx = ctx(db);
@@ -995,6 +1203,14 @@ mod tests {
         );
         let w = proven_write(&ctx.db, ctx.job_id, 2);
         let lines = vec![(inv, "C1".to_string())];
+        let receipts = vec![crate::jobs::planner::PlannedReceipt {
+            key: "barezpakhsh:7011:C1".into(),
+            invoice_id: inv,
+            number: "7011".into(),
+            code: "C1".into(),
+            line: None,
+            qty: 2,
+        }];
         let req = crate::landau::writer::ImportWrite {
             store: "store",
             mode: crate::domain::ImportMode::Quantity,
@@ -1002,6 +1218,7 @@ mod tests {
             min_margin_percent: 15.0,
             term: "قطعه",
             lines: &lines,
+            receipts: &receipts,
         };
         let out = crate::landau::writer::ShelfWriter::new(&client, &ctx.db, "barezpakhsh")
             .import(&w, &req, &mut Vec::new())
@@ -1092,6 +1309,7 @@ mod tests {
                 target_cost: 2_000,
                 items: &[2],
                 lines: &[(b, "C2".into())],
+                receipt_key: None,
             })
             .unwrap();
         let ctx = ctx(db);
@@ -1265,29 +1483,193 @@ mod tests {
         assert_eq!(judge(&i, &locate(&i, &[sold], &[])), Verdict::NotLanded);
     }
 
-    /// A restore that landed but whose patch did not: the row is live with its old values —
-    /// neither the trashed snapshot nor the target, so the seller decides.
-    #[test]
-    fn a_restore_without_its_patch_is_held() {
+    /// R-8: a receipt intent is settled by reading its key, never by comparing the row: found on
+    /// the intent's own row → `Landed` (its line marked); found on **another** row → `Superseded`
+    /// (held, the seller decides); absent after the settle reads → `NotLanded`.
+    #[tokio::test]
+    async fn a_receipt_intent_is_settled_by_its_key_and_its_row() {
         let db = Db::in_memory().unwrap();
-        let i = intent(
+        let inv = invoice(&db, "7100");
+        let ctx = ctx(db);
+        let snap = RowState::of(&row("s1", 3, 900), place::LIVE);
+        let open = |code: &str| {
+            let key = format!("barezpakhsh:7100:{}", code);
+            ctx.db
+                .open_intent(&NewIntent {
+                    job_id: ctx.job_id,
+                    kind: "IMPORT",
+                    store: "store",
+                    product: "p1",
+                    authenticity: "ORIGINAL",
+                    verb: "RECEIPT",
+                    snapshot: &snap,
+                    // the writer stores the sent quantity and cost here, so the key read can
+                    // tell this transfer from another record under the key
+                    target_inventory: Some(2),
+                    target_cost: 900,
+                    items: &[1],
+                    lines: &[(inv, code.to_string())],
+                    receipt_key: Some(&key),
+                })
+                .unwrap()
+        };
+        let own = open("C1");
+        let other = open("C2");
+        let gone = open("C3");
+        let diff = open("C4");
+        let (url, _seen) = stub::serve(move |r| {
+            if r.path.contains("deleted=true") {
+                Reply::Status(200, page(&[]))
+            } else if r.path.starts_with("/career/stocks/receipts/") {
+                let record = |stock: &str, qty: i64| {
+                    json!({"key": "k", "stock": stock, "quantity": qty, "applied": qty,
+                           "shortfall": 0, "cost": 900, "before": 3, "after": 5})
+                    .to_string()
+                };
+                if r.path.contains("C1?") {
+                    Reply::Status(200, record("s1", 2))
+                } else if r.path.contains("C2?") {
+                    Reply::Status(200, record("s2", 2))
+                } else if r.path.contains("C4?") {
+                    // the same row, another payload: another transfer under the key
+                    Reply::Status(200, record("s1", 5))
+                } else {
+                    Reply::Status(
+                        404,
+                        r#"{"message":"no receipt carries this key in this store"}"#.into(),
+                    )
+                }
+            } else {
+                Reply::Status(200, page(&[]))
+            }
+        });
+        let client = LandauClient::new(&url, "apt-test").unwrap();
+        reconcile_with(&ctx, &client, "store", Duration::ZERO)
+            .await
+            .unwrap();
+        let state = |id: i64| ctx.db.intent(id).unwrap().unwrap().status;
+        assert_eq!(state(own), status::LANDED);
+        assert_eq!(
+            state(other),
+            status::SUPERSEDED,
+            "another row's receipt is held"
+        );
+        assert_eq!(state(gone), status::NOT_LANDED);
+        assert_eq!(
+            state(diff),
+            status::SUPERSEDED,
+            "the same row with another payload is another transfer under the key"
+        );
+        let marked = ctx.db.imported_lines().unwrap();
+        assert!(marked.contains(&(inv, "C1".into())));
+        assert!(!marked.contains(&(inv, "C2".into())));
+        assert!(!marked.contains(&(inv, "C4".into())));
+        // the LANDED detail carries the record's own units: the audit of a failed item reads them
+        let landed = ctx.db.intent(own).unwrap().unwrap();
+        assert_eq!(
+            landed
+                .outcome
+                .as_ref()
+                .and_then(|o| o.get("applied"))
+                .and_then(serde_json::Value::as_i64),
+            Some(2)
+        );
+    }
+
+    /// Plan 140's review (L-5): one transient gateway error on a receipt key read leaves that
+    /// intent open for the next job — it never fails the whole job, and the writer's guard holds
+    /// the row meanwhile.
+    #[tokio::test]
+    async fn a_transient_receipt_key_read_leaves_the_intent_open() {
+        let db = Db::in_memory().unwrap();
+        let ctx = ctx(db);
+        let snap = RowState::of(&row("s1", 3, 900), place::LIVE);
+        let id = ctx
+            .db
+            .open_intent(&NewIntent {
+                job_id: ctx.job_id,
+                kind: "IMPORT",
+                store: "store",
+                product: "p1",
+                authenticity: "ORIGINAL",
+                verb: "RECEIPT",
+                snapshot: &snap,
+                target_inventory: Some(5),
+                target_cost: 900,
+                items: &[1],
+                lines: &[],
+                receipt_key: Some("barezpakhsh:7200:C1"),
+            })
+            .unwrap();
+        let (url, _seen) = stub::serve(|r| {
+            if r.path.starts_with("/career/stocks/receipts/") {
+                Reply::Status(503, r#"{"message":"busy"}"#.into())
+            } else if r.path.contains("deleted=true") {
+                Reply::Status(200, page(&[]))
+            } else {
+                Reply::Status(200, page(&[row_json("s1", "p1", 3, 900)]))
+            }
+        });
+        let client = LandauClient::new(&url, "apt-test").unwrap();
+        reconcile_with(&ctx, &client, "store", Duration::ZERO)
+            .await
+            .expect("a transient key read does not fail the job");
+        assert_eq!(
+            ctx.db.intent(id).unwrap().unwrap().status,
+            status::OPEN,
+            "left open for the next run"
+        );
+    }
+
+    /// A **pure** restore changes no value (plan 140 R-5): the row back on the live shelf holding
+    /// what it held in the trash, with a target that is exactly that snapshot, is `Landed` — even
+    /// when the row stated no cost and the target records it as 0. A zero-mode restore+patch is
+    /// still one intent: the row back at its snapshot but short of the patch's cost is held, or
+    /// the seller would never learn the new cost never landed.
+    #[test]
+    fn a_pure_restore_at_its_values_landed_but_a_missing_patch_is_held() {
+        let db = Db::in_memory().unwrap();
+        let mut uncosted = row("s1", 2, 0);
+        uncosted.cost = None;
+        let pure = intent(
             &db,
             "RESTORE",
-            RowState::of(&row("s1", 2, 700), place::TRASH),
-            Some(4),
-            1_000,
+            RowState::of(&uncosted, place::TRASH),
+            Some(2),
+            0,
         );
         assert_eq!(
-            judge(&i, &locate(&i, &[], &[row("s1", 2, 700)])),
+            judge(&pure, &locate(&pure, &[], &[uncosted.clone()])),
             Verdict::NotLanded
         );
         assert_eq!(
-            judge(&i, &locate(&i, &[row("s1", 2, 700)], &[])),
-            Verdict::Superseded
+            judge(&pure, &locate(&pure, &[uncosted.clone()], &[])),
+            Verdict::Landed,
+            "the restore did land; its values never moved"
         );
         assert_eq!(
-            judge(&i, &locate(&i, &[row("s1", 4, 1_000)], &[])),
-            Verdict::Landed
+            judge(&pure, &locate(&pure, &[row("s1", 3, 800)], &[])),
+            Verdict::Superseded,
+            "a row moved on its own is held"
+        );
+
+        // zero mode's restore+patch, one intent: only the restore arrived
+        let patched = intent(
+            &db,
+            "RESTORE",
+            RowState::of(&row("s1", 2, 700), place::TRASH),
+            Some(2),
+            1_000,
+        );
+        assert_eq!(
+            judge(&patched, &locate(&patched, &[row("s1", 2, 700)], &[])),
+            Verdict::Superseded,
+            "the row came back, but the cost this write targeted never landed"
+        );
+        assert_eq!(
+            judge(&patched, &locate(&patched, &[row("s1", 2, 1_000)], &[])),
+            Verdict::Landed,
+            "restore and patch both landed"
         );
     }
 }

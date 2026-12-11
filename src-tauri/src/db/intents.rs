@@ -87,6 +87,9 @@ pub struct NewIntent<'a> {
     pub items: &'a [i64],
     /// The `(invoice, code)` lines this write transfers; marked when it lands.
     pub lines: &'a [(i64, String)],
+    /// A `RECEIPT` write's transfer key (plan 140): reconciliation settles the intent by reading
+    /// this key back from Landau, never by comparing the row.
+    pub receipt_key: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -103,6 +106,8 @@ pub struct IntentRow {
     pub target_cost: i64,
     pub items: Vec<i64>,
     pub lines: Vec<(i64, String)>,
+    /// Set on a `RECEIPT` intent: the key the transfer is settled by (plan 140).
+    pub receipt_key: Option<String>,
     pub status: String,
     pub outcome: Option<Value>,
     pub opened_at: String,
@@ -117,7 +122,8 @@ pub struct IntentRow {
 const COLUMNS: &str =
     "id, job_id, kind, store, product, authenticity, stock_id, verb, snap_where, \
     snap_inventory, snap_cost, snap_updated_at, target_inventory, target_cost, items_json, \
-    lines_json, status, outcome_json, opened_at, closed_at, resolved_at, resolution, attempted_at";
+    lines_json, status, outcome_json, opened_at, closed_at, resolved_at, resolution, attempted_at, \
+    receipt_key";
 
 fn intent_from(r: &Row<'_>) -> rusqlite::Result<IntentRow> {
     let items: String = r.get(14)?;
@@ -149,6 +155,7 @@ fn intent_from(r: &Row<'_>) -> rusqlite::Result<IntentRow> {
         resolved_at: r.get(20)?,
         resolution: r.get(21)?,
         attempted_at: r.get(22)?,
+        receipt_key: r.get(23)?,
     })
 }
 
@@ -161,8 +168,8 @@ impl Db {
             c.execute(
                 "INSERT INTO write_intents(job_id, kind, store, product, authenticity, stock_id, verb,
                     snap_where, snap_inventory, snap_cost, snap_updated_at, target_inventory,
-                    target_cost, items_json, lines_json, status, opened_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'OPEN', ?16)",
+                    target_cost, items_json, lines_json, status, opened_at, receipt_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'OPEN', ?16, ?17)",
                 params![
                     n.job_id,
                     n.kind,
@@ -180,9 +187,25 @@ impl Db {
                     items,
                     lines,
                     now(),
+                    n.receipt_key,
                 ],
             )?;
             Ok(c.last_insert_rowid())
+        })
+    }
+
+    /// Plan 140's review: a receipt held after it was sent records the `(invoice, code)` pair its
+    /// units belong to, even when it was not the pair's last receipt (those carry no line, so a
+    /// landing by one of them must not mark the pair early). The seller's «روی قفسه هست» then
+    /// marks the pair through [`Self::resolve_intent`], so the hold is a decision, not a
+    /// sentence repeated on every run.
+    pub fn set_intent_lines(&self, id: i64, lines: &[(i64, String)]) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE write_intents SET lines_json = ?2 WHERE id = ?1 AND status = 'OPEN'",
+                params![id, json!(lines).to_string()],
+            )?;
+            Ok(())
         })
     }
 
@@ -379,7 +402,7 @@ fn mark_lines(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<()> {
     )?;
     let lines: Vec<(i64, String)> = serde_json::from_str(&lines).unwrap_or_default();
     let mut st = c.prepare(
-        "INSERT OR IGNORE INTO invoice_imports(invoice_id, code, job_id) VALUES (?1, ?2, ?3)",
+        "INSERT OR IGNORE INTO invoice_imports(invoice_id, code, job_id, applied_by) VALUES (?1, ?2, ?3, 'receipt')",
     )?;
     for (invoice, code) in &lines {
         st.execute(params![invoice, code, job])?;
@@ -427,6 +450,7 @@ mod tests {
             target_cost: 1_000,
             items: &[11, 12],
             lines,
+            receipt_key: None,
         })
         .unwrap()
     }

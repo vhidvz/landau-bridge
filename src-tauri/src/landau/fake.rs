@@ -29,10 +29,26 @@ pub struct Row {
     pub updated: u64,
 }
 
+/// One stock receipt as the fake holds it (plan 140): applied at most once per key, relative to the
+/// row as it stood.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Receipt {
+    pub key: String,
+    pub stock: String,
+    pub quantity: i64,
+    pub applied: i64,
+    pub shortfall: i64,
+    pub cost: Option<i64>,
+    pub before: i64,
+    pub after: i64,
+    pub source: serde_json::Value,
+}
+
 struct State {
     store: String,
     registry: Vec<Candidate>,
     rows: Vec<Row>,
+    receipts: Vec<Receipt>,
     next_id: u64,
     clock: u64,
 }
@@ -54,6 +70,7 @@ impl FakeLandau {
             store: store.to_string(),
             registry,
             rows,
+            receipts: Vec::new(),
             next_id: 1,
             clock: 1,
         }));
@@ -74,6 +91,22 @@ impl FakeLandau {
         s.rows
             .iter()
             .find(|r| r.product == product && !r.deleted)
+            .cloned()
+    }
+
+    /// Every receipt the fake holds, in the order it applied them.
+    pub fn receipts(&self) -> Vec<Receipt> {
+        self.state.lock().unwrap().receipts.clone()
+    }
+
+    /// The receipt a key names, if any.
+    pub fn receipt(&self, key: &str) -> Option<Receipt> {
+        self.state
+            .lock()
+            .unwrap()
+            .receipts
+            .iter()
+            .find(|r| r.key == key)
             .cloned()
     }
 
@@ -113,6 +146,15 @@ fn status(code: u16, message: &str) -> Reply {
     Reply::Status(code, json!({ "message": message }).to_string())
 }
 
+/// A refusal as production emits it (`all-exceptions.filter.ts`): the code is the error's `name`
+/// and rides beside the message — the bridge's transport rules key on it (plan 140 review, L-1).
+fn refusal(code: &str, http: u16, message: &str) -> Reply {
+    Reply::Status(
+        http,
+        json!({ "name": code, "message": message }).to_string(),
+    )
+}
+
 fn stock_json(r: &Row, store: &str) -> Value {
     json!({
         "id": r.id,
@@ -127,9 +169,54 @@ fn stock_json(r: &Row, store: &str) -> Value {
     })
 }
 
+fn receipt_value(r: &Receipt) -> Value {
+    json!({
+        "key": r.key,
+        "stock": r.stock,
+        "store": "",
+        "business": BUSINESS,
+        "quantity": r.quantity,
+        "applied": r.applied,
+        "shortfall": r.shortfall,
+        "cost": r.cost,
+        "before": r.before,
+        "after": r.after,
+        "source": r.source,
+        "by": "fake",
+        "at": "2026-11-09T09:00:00.000Z",
+    })
+}
+
 fn contains(hay: &Option<String>, needle: &str) -> bool {
     hay.as_deref()
         .is_some_and(|h| h.to_lowercase().contains(&needle.to_lowercase()))
+}
+
+/// A path segment as the request carried it, percent-decoded: `receipts::get` builds the key with
+/// `path_segments_mut().push`, which encodes every byte a URL path cannot carry (Persian text, a
+/// space) and leaves `:` alone.
+fn decoded_segment(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(high * 16 + low);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn answer(state: &Arc<Mutex<State>>, req: &Req) -> Reply {
@@ -264,6 +351,100 @@ fn answer(state: &Arc<Mutex<State>>, req: &Req) -> Reply {
             }
             ok(json!({"rows": rows}))
         }
+        ("GET", p) if p.starts_with("/career/stocks/receipts/") => {
+            let rest = &p["/career/stocks/receipts/".len()..];
+            let key = decoded_segment(rest.split('?').next().unwrap_or(rest));
+            match s.receipts.iter().find(|r| r.key == key) {
+                Some(r) => ok(receipt_value(r)),
+                None => status(404, "no receipt carries this key in this store"),
+            }
+        }
+        ("POST", p) if p.starts_with("/career/stocks/") && p.ends_with("/receipts") => {
+            let b = req.json();
+            let id = &p["/career/stocks/".len()..p.len() - "/receipts".len()];
+            let source = b.get("source").cloned().unwrap_or(Value::Null);
+            let part = |name: &str| {
+                source
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .map(super::receipts::receipt_part)
+                    .unwrap_or_default()
+            };
+            let (supplier, invoice, code) = (part("supplier"), part("invoice"), part("code"));
+            let line = source
+                .get("line")
+                .and_then(Value::as_str)
+                .map(super::receipts::receipt_part);
+            let wanted = super::receipts::receipt_key(&supplier, &invoice, &code, line.as_deref());
+            let sent = b["key"].as_str().unwrap_or("");
+            if wanted.as_deref() != Some(sent) {
+                return refusal("key_mismatch", 400, "the key is not the join of source");
+            }
+            let quantity = b["quantity"].as_i64().unwrap_or(0);
+            let cost = b["cost"].as_i64();
+            if quantity == 0 && cost.is_none() {
+                return status(400, "a zero receipt must carry a cost");
+            }
+            if quantity < 0 && cost.is_some() {
+                return status(400, "a return states no cost");
+            }
+            let Some(idx) = s.rows.iter().position(|r| r.id == id && !r.deleted) else {
+                return status(404, "stock not found");
+            };
+            let normalized_source = json!({
+                "supplier": supplier, "invoice": invoice, "code": code,
+                "line": line,
+            });
+            if let Some(stored) = s.receipts.iter().find(|r| r.key == sent) {
+                let same = stored.quantity == quantity
+                    && stored.cost == cost
+                    && stored.source == normalized_source;
+                if !same {
+                    return refusal(
+                        "idempotency_conflict",
+                        409,
+                        "this key carries another transfer",
+                    );
+                }
+                let stock = stock_json(&s.rows[idx], &store);
+                return ok(json!({
+                    "receipt": receipt_value(stored),
+                    "stock": stock,
+                    "replayed": true,
+                }));
+            }
+            s.clock += 1;
+            let clock = s.clock;
+            let row = &mut s.rows[idx];
+            let before = row.inventory;
+            let after = (before + quantity).max(0);
+            let applied = after - before;
+            let shortfall = (-(before + quantity)).max(0);
+            if let Some(c) = cost {
+                row.cost = Some(c);
+                row.price = Some(rule_price(c));
+            }
+            row.inventory = after;
+            row.updated = clock;
+            let receipt = Receipt {
+                key: sent.to_string(),
+                stock: id.to_string(),
+                quantity,
+                applied,
+                shortfall,
+                cost,
+                before,
+                after,
+                source: normalized_source,
+            };
+            let reply = json!({
+                "receipt": receipt_value(&receipt),
+                "stock": stock_json(row, &store),
+                "replayed": false,
+            });
+            s.receipts.push(receipt);
+            Reply::Status(201, reply.to_string())
+        }
         (method, p) if p.starts_with("/career/stocks/") => {
             let rest = &p["/career/stocks/".len()..];
             let (id, restore) = match rest.strip_suffix("/restore") {
@@ -297,5 +478,145 @@ fn answer(state: &Arc<Mutex<State>>, req: &Req) -> Reply {
             ok(reply)
         }
         _ => status(404, &format!("Cannot {} {}", req.method, req.path)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::landau::receipts::{self, ReceiptBody, ReceiptRetry, ReceiptSend, ReceiptSource};
+    use crate::landau::LandauClient;
+    use std::time::Duration;
+
+    fn fake() -> FakeLandau {
+        FakeLandau::start(
+            "store",
+            vec![Candidate {
+                id: "p1".into(),
+                name: "قطعه".into(),
+                alias: None,
+                brand: None,
+                score: 0.0,
+            }],
+            vec![Row {
+                id: "s1".into(),
+                product: "p1".into(),
+                inventory: 3,
+                cost: Some(900),
+                price: Some(1_035),
+                authenticity: "ORIGINAL".into(),
+                deleted: false,
+                updated: 1,
+            }],
+        )
+    }
+
+    fn body(quantity: i64) -> ReceiptBody {
+        ReceiptBody {
+            key: "barezpakhsh:9001:C1".into(),
+            quantity,
+            cost: (quantity > 0).then_some(5_000),
+            source: ReceiptSource {
+                supplier: "barezpakhsh".into(),
+                invoice: "9001".into(),
+                code: "C1".into(),
+                line: None,
+            },
+        }
+    }
+
+    fn retry() -> ReceiptRetry {
+        ReceiptRetry {
+            attempts: 2,
+            delays: vec![Duration::from_millis(1)],
+            key_reads: 2,
+            key_read_gap: Duration::from_millis(1),
+        }
+    }
+
+    /// Plan 140 DoD: the same invoice line imported twice applies once — the second send is a
+    /// replay, the row moved by exactly the units once, and one receipt is on record.
+    #[tokio::test]
+    async fn the_same_receipt_applied_twice_moves_the_row_once() {
+        let fake = fake();
+        let client = LandauClient::new(&fake.url, "apt-test").unwrap();
+        let first = receipts::send(&client, "store", "s1", &body(2), &retry()).await;
+        let ReceiptSend::Applied(reply) = first else {
+            panic!("{first:?}")
+        };
+        assert!(!reply.replayed);
+        assert_eq!(reply.receipt.applied, 2);
+        let second = receipts::send(&client, "store", "s1", &body(2), &retry()).await;
+        let ReceiptSend::Applied(reply) = second else {
+            panic!("{second:?}")
+        };
+        assert!(reply.replayed, "the same key and payload is a replay");
+        assert_eq!(fake.row("s1").unwrap().inventory, 5, "the units moved once");
+        assert_eq!(fake.receipts().len(), 1);
+        assert_eq!(fake.receipts()[0].applied, 2);
+        assert_eq!(fake.row("s1").unwrap().cost, Some(5_000));
+    }
+
+    /// A changed quantity under the same key is an `idempotency_conflict`, never a second
+    /// application (decision 196(c)) — and the bridge settles it by the record the key names
+    /// (plan 140 review, L-1: production's refusal carries its `name`).
+    #[tokio::test]
+    async fn a_changed_quantity_under_one_key_applies_nothing_and_is_settled_by_its_record() {
+        let fake = fake();
+        let client = LandauClient::new(&fake.url, "apt-test").unwrap();
+        assert!(matches!(
+            receipts::send(&client, "store", "s1", &body(2), &retry()).await,
+            ReceiptSend::Applied(_)
+        ));
+        match receipts::send(&client, "store", "s1", &body(3), &retry()).await {
+            ReceiptSend::Reconciled(found) => {
+                assert_eq!(
+                    (found.quantity, found.applied),
+                    (2, 2),
+                    "the record of the transfer that exists"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fake.row("s1").unwrap().inventory, 5, "nothing moved again");
+        assert_eq!(fake.receipts().len(), 1);
+    }
+
+    /// A key carrying Persian text is percent-encoded into the key-read URL by
+    /// `path_segments_mut().push`; the fake decodes it and finds the receipt (the route the
+    /// reconcile tests' stub never exercised).
+    #[tokio::test]
+    async fn a_persian_keys_read_finds_its_receipt() {
+        let fake = fake();
+        let client = LandauClient::new(&fake.url, "apt-test").unwrap();
+        let mut b = body(2);
+        b.key = "barezpakhsh:9001:سیب".into();
+        b.source.code = "سیب".into();
+        assert!(matches!(
+            receipts::send(&client, "store", "s1", &b, &retry()).await,
+            ReceiptSend::Applied(_)
+        ));
+        let found = receipts::get(&client, &b.key, "store")
+            .await
+            .unwrap()
+            .expect("the receipt reads back by its decoded key");
+        assert_eq!(found.key, b.key);
+    }
+
+    /// A return beyond the shelf is floored by Landau, which reports the shortfall — the bridge
+    /// neither clamps nor computes it (plan 140 Q-4, R-15).
+    #[tokio::test]
+    async fn a_negative_receipt_reports_landaus_shortfall() {
+        let fake = fake();
+        let client = LandauClient::new(&fake.url, "apt-test").unwrap();
+        let mut b = body(-5);
+        b.cost = None;
+        let ReceiptSend::Applied(reply) =
+            receipts::send(&client, "store", "s1", &b, &retry()).await
+        else {
+            panic!("a return applies")
+        };
+        assert_eq!((reply.receipt.applied, reply.receipt.shortfall), (-3, 2));
+        assert_eq!(fake.row("s1").unwrap().inventory, 0);
     }
 }

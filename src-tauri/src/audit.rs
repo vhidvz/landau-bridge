@@ -174,6 +174,8 @@ pub struct UnitTransfer {
     pub name: String,
     pub code: String,
     pub qty: i64,
+    /// The receipts behind these units, each with its reply (plan 140): the transfer's keys.
+    pub receipts: Option<serde_json::Value>,
 }
 
 /// The seller's word that a row's stock was counted after these transfers (PI-19), still standing.
@@ -343,6 +345,7 @@ fn transfer_of(w: &ShelfWrite) -> Option<UnitTransfer> {
         name: w.name.clone(),
         code: w.code.clone(),
         qty: w.qty,
+        receipts: w.receipts.clone(),
     })
 }
 
@@ -1851,6 +1854,7 @@ mod tests {
             name: "n".into(),
             code: "c".into(),
             qty: 2,
+            receipts: None,
         };
         let row = |id: &str, doubts: Vec<Doubt>, decisive: bool, unread: bool| AuditRow {
             stock_id: id.into(),
@@ -2159,6 +2163,7 @@ mod tests {
             cost_before: None,
             available: Some(true),
             qty: 0,
+            receipts: None,
         };
         let p = provenance(vec![w(1, "CW3.6", 91_300), w(2, "CW4.8", 96_800)]);
         assert_eq!(p["row"].last.as_ref().unwrap().names, ["CW4.8"]);

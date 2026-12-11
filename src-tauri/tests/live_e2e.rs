@@ -8,7 +8,7 @@ use landau_bridge_lib::inspect;
 use landau_bridge_lib::jobs::import::{self, ImportParams, Outcome};
 use landau_bridge_lib::jobs::pricing::floor_price;
 use landau_bridge_lib::jobs::{refresh, JobCtx, Services};
-use landau_bridge_lib::landau::{fixture, LandauClient, PatchBody};
+use landau_bridge_lib::landau::{fixture, LandauClient};
 use landau_bridge_lib::matching::gate::Verdict;
 use landau_bridge_lib::secrets::SecretStore;
 use landau_bridge_lib::settings::{Settings, SettingsPatch, SUPPLIER_ID};
@@ -16,6 +16,33 @@ use landau_bridge_lib::supplier;
 
 fn env(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.is_empty())
+}
+
+/// The shelf's projected count for one row — a mirror read, which can trail the write by seconds
+/// ([read-after-write](../../../../.claude/rules/real-world-platform.md)).
+async fn shelf_inventory(landau: &LandauClient, store: &str, stock: &str) -> i64 {
+    landau
+        .shelf(store)
+        .await
+        .expect("shelf")
+        .into_iter()
+        .find(|r| r.id == stock)
+        .unwrap_or_else(|| panic!("row {stock} on the shelf"))
+        .inventory
+}
+
+/// That count once the projection catches the write, polled rather than slept on; the last value
+/// after ~15 s when it never does.
+async fn wait_for_inventory(landau: &LandauClient, store: &str, stock: &str, want: i64) -> i64 {
+    let mut last = shelf_inventory(landau, store, stock).await;
+    for _ in 0..30 {
+        if last == want {
+            return last;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        last = shelf_inventory(landau, store, stock).await;
+    }
+    last
 }
 
 /// Resolve a paused review the way a seller in a hurry would: the top candidate of the first
@@ -349,27 +376,195 @@ async fn quantity_import_is_idempotent_across_runs() {
             .map(|i| (&i.code, &i.status, &i.error_kind))
             .collect::<Vec<_>>()
     );
-    // a row restored from the trash is a fresh attach (its old figure is gone); every other row
-    // is the shelf figure plus the net quantity, floored at zero.
-    let restored: Vec<i64> = detail1
-        .events
-        .iter()
-        .filter(|e| e.level == "INFO" && e.message.contains("بازیابی"))
-        .filter_map(|e| e.detail.as_ref()?.get("item_id")?.as_i64())
-        .collect();
+    // Plan 140: every quantity write is a receipt, relative to the row as Landau found it —
+    // `qty_before` is the receipt's own `before`, so a restored row keeps its count instead of
+    // being reset (R-5). A net negative is floored by Landau, not by the bridge. A receipt already
+    // on record under its key replays and moves nothing (a second run of this test on one store
+    // meets its own keys); one that applied moves the row by Landau's `applied`.
     for i in &done1 {
-        let base = if restored.contains(&i.id) {
-            0
-        } else {
-            i.qty_before.unwrap_or(0)
-        };
+        assert_eq!(
+            i.action.as_deref(),
+            Some("RECEIPT"),
+            "{}: a quantity write is a receipt",
+            i.code
+        );
+        let keys = i
+            .receipt_keys
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !keys.is_empty(),
+            "{}: the write records its receipt keys",
+            i.code
+        );
+        let moved: i64 = keys
+            .iter()
+            .map(|k| {
+                if k["replayed"].as_bool().unwrap_or(false) {
+                    0
+                } else {
+                    k["applied"].as_i64().unwrap_or(0)
+                }
+            })
+            .sum();
         assert_eq!(
             i.qty_after,
-            Some((base + i.qty).max(0)),
-            "{}: inventory after the write (restored: {})",
-            i.code,
-            restored.contains(&i.id)
+            Some(i.qty_before.unwrap_or(0) + moved),
+            "{}: the row moved by the receipts that applied, and by nothing a replay re-sent",
+            i.code
         );
+        if keys
+            .iter()
+            .all(|k| !k["replayed"].as_bool().unwrap_or(false))
+        {
+            let floored: i64 = keys
+                .iter()
+                .map(|k| k["shortfall"].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(
+                moved,
+                i.qty + floored,
+                "{}: a transfer that applied moved the bought units, less what Landau floored",
+                i.code
+            );
+        }
+    }
+
+    // ---- plan 140's live half: each transfer is on record under its key; the same key replays
+    // and moves nothing; and a receipt adds to an external movement (a till sale) rather than
+    // erasing it.
+    let landau = LandauClient::new(&url, &token).unwrap();
+    for i in &done1 {
+        let keys = i
+            .receipt_keys
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !keys.is_empty(),
+            "{}: the write records its receipt keys",
+            i.code
+        );
+        let stock_id = i.stock_id.clone().expect("written");
+        for k in keys {
+            let key = k["key"].as_str().expect("a key");
+            let found = landau_bridge_lib::landau::receipts::get(&landau, key, &store)
+                .await
+                .expect("the key read answers")
+                .unwrap_or_else(|| panic!("{key}: the receipt is on record"));
+            assert_eq!(found.stock, stock_id, "{key}: the row it moved");
+            assert_eq!(
+                Some(found.applied),
+                k["applied"].as_i64(),
+                "{key}: the reply the item recorded"
+            );
+            // the row the item's write left, once the projection catches it: the reply's figure is
+            // the row, and a replay must not move it
+            let before =
+                wait_for_inventory(&landau, &store, &stock_id, i.qty_after.unwrap_or(0)).await;
+            let parts: Vec<&str> = key.split(':').collect();
+            assert!(parts.len() >= 3, "{key}");
+            let body = landau_bridge_lib::landau::receipts::ReceiptBody {
+                key: key.to_string(),
+                quantity: found.quantity,
+                cost: found.cost,
+                source: landau_bridge_lib::landau::receipts::ReceiptSource {
+                    supplier: parts[0].into(),
+                    invoice: parts[1].into(),
+                    code: parts[2].into(),
+                    line: parts.get(3).map(|s| s.to_string()),
+                },
+            };
+            match landau_bridge_lib::landau::receipts::send(
+                &landau,
+                &store,
+                &stock_id,
+                &body,
+                &landau_bridge_lib::landau::receipts::ReceiptRetry::default(),
+            )
+            .await
+            {
+                landau_bridge_lib::landau::receipts::ReceiptSend::Applied(reply) => {
+                    assert!(reply.replayed, "{key}: a resend replays");
+                    // the reply carries the row after the receipt; the shelf projection can trail it
+                    if let Some(stock) = reply.stock.as_ref() {
+                        assert_eq!(stock.inventory, before, "{key}: a replay moves nothing");
+                    }
+                }
+                // A lost reply on the resend is settled by the key read (R-7), which is the same
+                // answer: the record names this transfer, once, and the row below does not move.
+                // The first live drive met this when the platform's saga service died mid-run
+                // (2026-12-11), and demanding a POST answer made a correct outcome a failure.
+                landau_bridge_lib::landau::receipts::ReceiptSend::Reconciled(again) => {
+                    assert_eq!(again.key, key, "{key}: the key read names the transfer");
+                    assert_eq!(again.stock, stock_id, "{key}: the row it moved");
+                    assert_eq!(
+                        again.applied, found.applied,
+                        "{key}: the same transfer once"
+                    );
+                }
+                other => panic!("{key}: {other:?}"),
+            }
+            let after = wait_for_inventory(&landau, &store, &stock_id, before).await;
+            assert_eq!(after, before, "{key}: a replay moves nothing");
+        }
+        // a till sale between receipts (emulated with the fixture's absolute write) is not erased:
+        // the next receipt is relative to the row it finds. A per-run key keeps the leg re-runnable
+        // on a store this test has already transferred to.
+        let row_inventory =
+            wait_for_inventory(&landau, &store, &stock_id, i.qty_after.unwrap_or(0)).await;
+        if row_inventory > 0 {
+            fixture::set_inventory(&landau, &stock_id, row_inventory - 1)
+                .await
+                .expect("the emulated sale");
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock")
+                .as_millis();
+            let run = format!("p140live{nonce}");
+            let body = landau_bridge_lib::landau::receipts::ReceiptBody {
+                key: format!("barezpakhsh:{run}:{}", i.code),
+                quantity: 1,
+                cost: None,
+                source: landau_bridge_lib::landau::receipts::ReceiptSource {
+                    supplier: "barezpakhsh".into(),
+                    invoice: run,
+                    code: i.code.clone(),
+                    line: None,
+                },
+            };
+            match landau_bridge_lib::landau::receipts::send(
+                &landau,
+                &store,
+                &stock_id,
+                &body,
+                &landau_bridge_lib::landau::receipts::ReceiptRetry::default(),
+            )
+            .await
+            {
+                landau_bridge_lib::landau::receipts::ReceiptSend::Applied(reply) => {
+                    assert_eq!(reply.receipt.applied, 1);
+                    // the reply is the row after the receipt: the sale's −1 plus this +1
+                    if let Some(stock) = reply.stock.as_ref() {
+                        assert_eq!(
+                            stock.inventory, row_inventory,
+                            "{}: the sale's −1 survives the receipt's +1",
+                            i.code
+                        );
+                    }
+                }
+                other => panic!("{}: {other:?}", i.code),
+            }
+            let after = wait_for_inventory(&landau, &store, &stock_id, row_inventory).await;
+            assert_eq!(
+                after, row_inventory,
+                "{}: the sale's −1 survives the receipt's +1",
+                i.code
+            );
+        }
     }
 
     // ---- run 2: same window, nothing new fetched (a capped fetch would continue with the next
@@ -431,9 +626,10 @@ async fn quantity_import_is_idempotent_across_runs() {
         );
     }
 
-    // ---- cleanup: soft-delete rows these runs attached (a restored row is one of them) and put
-    // the quantities the runs added to existing rows back, so the fixture store is left where it
-    // was found.
+    // ---- cleanup: put each row's count back to what the receipt found (a receipt is relative),
+    // and soft-delete the rows the runs attached or restored, so the fixture store is left where it
+    // was found. A quantity write's item action is `RECEIPT` even when its row was attached first,
+    // so the attached rows are read from their ATTACH intents rather than the item action.
     for job_id in [first, second] {
         let detail = db.job_detail(job_id).unwrap();
         let restored: Vec<i64> = detail
@@ -442,28 +638,26 @@ async fn quantity_import_is_idempotent_across_runs() {
             .filter(|e| e.level == "INFO" && e.message.contains("بازیابی"))
             .filter_map(|e| e.detail.as_ref()?.get("item_id")?.as_i64())
             .collect();
+        let attached: Vec<String> = db
+            .with(|c| {
+                let mut st = c.prepare(
+                    "SELECT DISTINCT stock_id FROM write_intents
+                     WHERE job_id = ?1 AND verb = 'ATTACH' AND status = 'LANDED'
+                       AND stock_id IS NOT NULL",
+                )?;
+                let rows: Vec<String> = st
+                    .query_map([job_id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            })
+            .unwrap_or_default();
         for item in detail.items.iter().filter(|i| i.status == "DONE") {
             let Some(id) = &item.stock_id else { continue };
-            match (item.action.as_deref(), item.qty_before) {
-                (Some("ATTACH"), _) => {
-                    let _ = fixture::delete(&landau, id).await;
-                }
-                (Some("PATCH"), _) if restored.contains(&item.id) => {
-                    let _ = fixture::delete(&landau, id).await;
-                }
-                (Some("PATCH"), Some(before)) if item.qty_after != Some(before) => {
-                    let _ = fixture::patch(
-                        &landau,
-                        id,
-                        &PatchBody {
-                            inventory: Some(before),
-                            cost: None,
-                        },
-                    )
-                    .await;
-                }
-                _ => {}
+            if restored.contains(&item.id) || attached.contains(id) {
+                let _ = fixture::delete(&landau, id).await;
+                continue;
             }
+            let _ = fixture::set_inventory(&landau, id, item.qty_before.unwrap_or(0)).await;
         }
     }
 }

@@ -58,6 +58,14 @@ pub enum Outcome {
 pub async fn start(ctx: &JobCtx, svc: &Services, params: &ImportParams) -> Result<Outcome> {
     let (_, _, store) = svc.settings.require_landau()?;
     let store = store.to_string();
+    // Plan 140 Q-2: a quantity import never runs before the marking tells an old overwrite from a
+    // receipt. `Db::open` runs it; this refuses the job rather than trust a path that skipped it.
+    if params.mode == ImportMode::Quantity && !ctx.db.receipt_marking_done()? {
+        return Err(BridgeError::Other(
+            "پیش از نخستین انتقال با تعداد، ثبت رسیدهای قدیمی کامل نشد (این خطا نباید دیده شود). برنامه را یک بار ببندید و باز کنید."
+                .into(),
+        ));
+    }
     preflight(ctx, svc, &store).await?;
     // R-o: an earlier write whose outcome is unknown is settled before anything is aggregated —
     // a landed one marks its invoice lines, so they cannot be added to the shelf twice
@@ -748,6 +756,36 @@ async fn other_links(
     Ok(out)
 }
 
+/// Plan 140's receipts for one group of items: one per stored supplier invoice line, with the
+/// group's keys deduplicated. `plan_receipts` refuses a duplicate inside one item; across items
+/// two aggregation items can still normalize to one key (codes `C1` and `C۱` on one invoice), and
+/// the second send would be a silent replay (same payload) or a conflict while its units never
+/// moved — so the group is held for the seller, as one transfer.
+fn plan_group_receipts(
+    db: &Db,
+    group: &[&JobItemRow],
+    supplier: &str,
+) -> Result<Vec<crate::jobs::planner::PlannedReceipt>> {
+    let mut planned = Vec::new();
+    let mut keys_seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for item in group {
+        let stored = db.receipt_lines(&item.invoice_ids, &item.code)?;
+        for r in crate::jobs::planner::plan_receipts(supplier, &stored)? {
+            if let Some(first) = keys_seen.get(&r.key) {
+                return Err(BridgeError::Other(format!(
+                    "کلید رسید «{key}» از دو کد کالای این فاکتور ساخته شد ({first} و {code})؛ یک انتقال است، نه دو؛ برای اصلاح، در لاندا رسید جبرانی ثبت کنید.",
+                    key = r.key,
+                    first = first,
+                    code = item.code,
+                )));
+            }
+            keys_seen.insert(r.key.clone(), item.code.clone());
+            planned.push(r);
+        }
+    }
+    Ok(planned)
+}
+
 /// Price → write → reprice → report over every item that is PLANNED with a product.
 pub async fn commit(ctx: &JobCtx, svc: &Services) -> Result<()> {
     let (_, _, store) = svc.settings.require_landau()?;
@@ -1007,6 +1045,25 @@ pub async fn commit(ctx: &JobCtx, svc: &Services) -> Result<()> {
         } else {
             Vec::new()
         };
+        // Plan 140 Q-1: the receipts this write sends, one per stored supplier invoice line, each
+        // with its stable key. The planner derives them; the writer sends and marks them. A line
+        // whose key cannot be built (an empty part, a `:` inside one) holds **this item**, as
+        // `plan_receipts` promises; it never aborts the whole run and the items after it.
+        let receipts: Vec<crate::jobs::planner::PlannedReceipt> = if mode == ImportMode::Quantity {
+            match plan_group_receipts(&ctx.db, &group, SUPPLIER_ID) {
+                Ok(rs) => rs,
+                // A key that cannot be built, a duplicate pair or a cross-item collision holds
+                // the group (the planner's own `Other`); a database failure still aborts the job,
+                // as it did before the fix.
+                Err(e) if matches!(e, BridgeError::Other(_)) => {
+                    held(ctx, w.items(), &e)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            Vec::new()
+        };
         let term = group
             .iter()
             .find_map(|i| i.product_name.as_deref())
@@ -1018,6 +1075,7 @@ pub async fn commit(ctx: &JobCtx, svc: &Services) -> Result<()> {
             min_margin_percent: svc.settings.min_margin_percent,
             term,
             lines: &lines,
+            receipts: &receipts,
         };
         match writer.import(w, &req, &mut shelf).await {
             Ok(done) => {
@@ -1080,6 +1138,34 @@ pub async fn commit(ctx: &JobCtx, svc: &Services) -> Result<()> {
                             ),
                         )?;
                     }
+                    // Plan 140 task 3: every transfer key and its reply, on the lead item and in
+                    // the run log — the audit's record of which receipt moved which units.
+                    if lead && !done.receipts.is_empty() {
+                        let keys: Vec<serde_json::Value> = done
+                            .receipts
+                            .iter()
+                            .map(|r| {
+                                json!({
+                                    "key": r.key, "applied": r.applied,
+                                    "shortfall": r.shortfall, "replayed": r.replayed,
+                                    "by": r.by,
+                                })
+                            })
+                            .collect();
+                        patch.push((
+                            "receipt_keys_json",
+                            t(&serde_json::Value::Array(keys.clone()).to_string()),
+                        ));
+                        ctx.info(
+                            "WRITE",
+                            &format!("{} رسید روی قفسه ثبت شد.", done.receipts.len()),
+                            Some(json!({
+                                "item_id": item.id,
+                                "stock_id": done.stock_id,
+                                "receipts": keys,
+                            })),
+                        );
+                    }
                     ctx.item(item.id, &patch)?;
                     written.push((item.id, done.stock_id.clone()));
                 }
@@ -1100,6 +1186,8 @@ pub async fn commit(ctx: &JobCtx, svc: &Services) -> Result<()> {
         "done": count("DONE"),
         "attached": all.iter().filter(|i| i.action.as_deref() == Some("ATTACH")).count(),
         "patched": all.iter().filter(|i| i.action.as_deref() == Some("PATCH")).count(),
+        // plan 140: a quantity item's units travel as receipts, never an ATTACH or PATCH count
+        "received": all.iter().filter(|i| i.action.as_deref() == Some("RECEIPT")).count(),
         // held rows are counted apart (plan 130 R-h), never twice
         "skipped": all.iter().filter(|i| i.status == "SKIPPED" && !i.error_kind.as_deref().is_some_and(|k| IDENTITY_KINDS.contains(&k))).count(),
         "held": all.iter().filter(|i| i.error_kind.as_deref().is_some_and(|k| IDENTITY_KINDS.contains(&k))).count(),
@@ -1638,6 +1726,66 @@ mod tests {
         assert_eq!(
             (last.actor.as_str(), last.evidence.as_deref()),
             ("SELLER", Some("shown"))
+        );
+    }
+
+    /// Plan 140's review (M-3): two aggregation items whose codes normalize to one key (`C1`
+    /// and `C۱`) are one transfer, not two; the group is held instead of the second item's units
+    /// becoming a silent replay.
+    #[test]
+    fn two_codes_normalizing_to_one_key_hold_the_group() {
+        let db = crate::db::Db::in_memory().unwrap();
+        let job = db
+            .create_job("IMPORT", Some("QUANTITY"), None, "store", false)
+            .unwrap();
+        let inv = db
+            .upsert_invoice(
+                "barezpakhsh",
+                &crate::domain::InvoiceHeader {
+                    number: "9500".into(),
+                    kind: crate::domain::InvoiceKind::Sale,
+                    date_jalali: "1404/08/18".into(),
+                    date_iso: "2025-11-09".into(),
+                    paid: true,
+                    url: "/f/9500".into(),
+                },
+            )
+            .unwrap();
+        let line = |line_no: u32, code: &str, qty: i64| crate::domain::InvoiceLine {
+            line_no,
+            code: code.into(),
+            name: "n".into(),
+            qty,
+            unit: "دست".into(),
+            unit_price: 100,
+        };
+        db.replace_lines(inv, &[line(1, "C1", 2), line(2, "C۱", 3)])
+            .unwrap();
+        let item = |code: &str| {
+            let id = db.add_job_item(job, code, code, 1).unwrap();
+            db.update_job_item(
+                id,
+                &[("invoice_ids_json", crate::jobs::t(&format!("[{inv}]")))],
+            )
+            .unwrap();
+            id
+        };
+        let (a, b) = (item("C1"), item("C۱"));
+        let all = db.job_items(job).unwrap();
+        let pair: Vec<&JobItemRow> = all.iter().filter(|i| i.id == a || i.id == b).collect();
+        assert!(
+            plan_group_receipts(&db, &pair, SUPPLIER_ID).is_err(),
+            "one key from two codes holds the group"
+        );
+        // the control: a distinct code plans its own receipt
+        let c = item("C2");
+        let all = db.job_items(job).unwrap();
+        let distinct: Vec<&JobItemRow> = all.iter().filter(|i| i.id == a || i.id == c).collect();
+        assert_eq!(
+            plan_group_receipts(&db, &distinct, SUPPLIER_ID)
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

@@ -28,6 +28,12 @@ const rowText = (r: RowState | null | undefined): string =>
   !r ? 'نامعلوم' : r.place === 'ABSENT' ? 'روی قفسه نبود' : `${r.place === 'TRASH' ? 'در سطل زباله، ' : ''}موجودی ${faNumber(r.inventory)} · قیمت خرید ${money(r.cost)}`;
 const targetText = (h: HeldWrite): string =>
   `${h.target_inventory == null ? '' : `موجودی ${faNumber(h.target_inventory)} · `}قیمت خرید ${money(h.target_cost)}`;
+// plan 140: a receipt intent is settled by its key, not by its row — so its held card names the
+// row the receipt actually moved, never an absent row or the local count the bridge never sent.
+const isReceipt = (h: HeldWrite): boolean => Boolean(h.receipt_key ?? h.outcome?.receipt_key);
+const receiptStock = (h: HeldWrite): string | null => h.outcome?.receipt_stock ?? h.outcome?.stock_id ?? null;
+const receiptApplied = (h: HeldWrite): number | null =>
+  typeof h.outcome?.applied === 'number' ? h.outcome.applied : null;
 const settle = async (h: HeldWrite, how: 'ON_SHELF' | 'TRANSFER_AGAIN') => {
   error.value = null; settling.value = h.id;
   try { await bridge.intentResolve(h.id, how); await load(); } catch (e) { error.value = e as BridgeError; } finally { settling.value = null; }
@@ -207,18 +213,23 @@ const dismissNotice = async () => {
             <h2 class="display text-[1.0625rem] text-paper">نوشتن‌های نگه‌داشته <span class="tabular text-paper-mute">({{ faNumber(held.length) }})</span></h2>
             <StatusPill tone="warn" label="منتظر تصمیم شما" />
           </div>
-          <p class="px-6 pt-4 text-sm text-paper-mute">پس از نوشتنی که پاسخش نرسید، این ردیف‌ها بیرون از پل تغییر کرده‌اند. تا نگویید کدام درست است، چیزی روی آن‌ها نوشته نمی‌شود.</p>
+          <p class="px-6 pt-4 text-sm text-paper-mute">پس از نوشتنی که پاسخش نرسید، وضعیت این ردیف‌ها روشن نیست. تا نگویید کدام درست است، چیزی روی آن‌ها نوشته نمی‌شود.</p>
           <ul class="divide-y divide-white/5 px-6 pb-2">
             <li v-for="h in held" :key="h.id" class="flex flex-wrap items-center justify-between gap-3 py-3.5">
               <div class="min-w-0 space-y-0.5 text-sm">
                 <p class="truncate font-medium text-paper" :title="h.supplier_names.join('، ')">{{ h.product_name ?? h.supplier_names[0] ?? h.product }}</p>
-                <p class="text-xs text-paper-mute">پیش از نوشتن: <span class="tabular">{{ rowText(h.snapshot) }}</span></p>
-                <p class="text-xs text-paper-mute">نوشتن عملیات <span class="tabular">{{ faNumber(h.job_id) }}</span>: <span class="tabular">{{ targetText(h) }}</span></p>
-                <p class="text-xs text-paper-dim">اکنون در لاندا: <span class="tabular">{{ rowText(h.outcome?.row) }}</span></p>
+                <template v-if="isReceipt(h)">
+                  <p class="text-xs text-paper-dim">رسید این نوشتن در لاندا ثبت شده است<span v-if="receiptStock(h)">، روی ردیف <span class="tabular">{{ receiptStock(h) }}</span></span><span v-if="receiptApplied(h) !== null">، با <span class="tabular">{{ faNumber(receiptApplied(h)!) }}</span> عدد اعمال‌شده</span>. «روی قفسه هست» را بزنید تا دیگر فرستاده نشود.</p>
+                </template>
+                <template v-else>
+                  <p class="text-xs text-paper-mute">پیش از نوشتن: <span class="tabular">{{ rowText(h.snapshot) }}</span></p>
+                  <p class="text-xs text-paper-mute">نوشتن عملیات <span class="tabular">{{ faNumber(h.job_id) }}</span>: <span class="tabular">{{ targetText(h) }}</span></p>
+                  <p class="text-xs text-paper-dim">اکنون در لاندا: <span class="tabular">{{ rowText(h.outcome?.row) }}</span></p>
+                </template>
               </div>
               <div class="flex gap-2">
                 <UButton size="sm" color="neutral" variant="outline" :loading="settling === h.id" :disabled="settling !== null" title="تعداد این فاکتورها روی قفسه هست؛ دیگر منتقل نمی‌شود" @click="settle(h, 'ON_SHELF')">روی قفسه هست</UButton>
-                <UButton size="sm" :loading="settling === h.id" :disabled="settling !== null" title="وارد کردن بعدی این فاکتورها را دوباره منتقل می‌کند" @click="settle(h, 'TRANSFER_AGAIN')">دوباره منتقل شود</UButton>
+                <UButton v-if="!isReceipt(h)" size="sm" :loading="settling === h.id" :disabled="settling !== null" title="وارد کردن بعدی این فاکتورها را دوباره منتقل می‌کند" @click="settle(h, 'TRANSFER_AGAIN')">دوباره منتقل شود</UButton>
               </div>
             </li>
           </ul>

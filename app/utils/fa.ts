@@ -161,7 +161,7 @@ export const statusTone = (status: string | null | undefined): Tone =>
 
 export interface SummaryTile { label: string; value: number }
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-const IMPORT_TILES: readonly [string, string][] = [['items', 'اقلام'], ['done', 'انجام‌شده'], ['attached', 'افزوده'], ['patched', 'به‌روز'], ['skipped', 'ردشده'], ['held', 'نگه‌داشته'], ['failed', 'ناموفق']];
+const IMPORT_TILES: readonly [string, string][] = [['items', 'اقلام'], ['done', 'انجام‌شده'], ['received', 'رسید'], ['attached', 'افزوده'], ['patched', 'به‌روز'], ['skipped', 'ردشده'], ['held', 'نگه‌داشته'], ['failed', 'ناموفق']];
 // The keys `jobs/refresh.rs` writes (PI-16: these once read `changed` and `skipped_manual`, which no core ever wrote).
 const REFRESH_TILES: readonly [string, string][] = [
   ['rows', 'ردیف‌ها'], ['patched', 'به‌روز'], ['unchanged', 'بدون تغییر'], ['repriced', 'قیمت‌گذاری شد'], ['skipped', 'ردشده'], ['held', 'نگه‌داشته'], ['failed', 'ناموفق'],

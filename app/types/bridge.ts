@@ -32,7 +32,9 @@ export interface Candidate { id: string; name: string; alias: string | null; bra
 export interface Scored { candidate: Candidate; similarity: number }
 export interface JobItemRow {
   id: number; job_id: number; code: string; name: string; qty: number; product_id: string | null; product_name: string | null;
-  stock_id: string | null; authenticity: Authenticity | null; action: 'ATTACH' | 'PATCH' | 'SKIP' | null;
+  stock_id: string | null; authenticity: Authenticity | null; action: 'ATTACH' | 'RECEIPT' | 'PATCH' | 'SKIP' | null;
+  /** Every stock receipt the write sent, each with Landau's reply (plan 140); null before that build. */
+  receipt_keys?: StockReceiptRecorded[] | null;
   qty_before: number | null; qty_after: number | null; cost: number | null; price_before: number | null; price_after: number | null;
   /** The row's cost before this job wrote it (plan 130 R-i); null for a new row or an older job. */
   cost_before?: number | null;
@@ -139,7 +141,15 @@ export interface RowState { place: 'LIVE' | 'TRASH' | 'ABSENT'; stock_id: string
 export interface HeldWrite {
   id: number; job_id: number; kind: 'IMPORT' | 'REFRESH'; store: string; product: string; authenticity: Authenticity; verb: string;
   snapshot: RowState; target_inventory: number | null; target_cost: number; items: number[]; status: string;
-  outcome: { row?: RowState } | null; opened_at: string; closed_at: string | null;
+  /** A RECEIPT write's transfer key (plan 140): the write is settled by reading it, not the row. */
+  receipt_key?: string | null;
+  outcome: {
+    row?: RowState;
+    /** Present for a RECEIPT intent: the key it was settled by and the row that carries it. */
+    receipt_key?: string | null; receipt_stock?: string | null; stock_id?: string;
+    applied?: number; shortfall?: number; by?: string;
+  } | null;
+  opened_at: string; closed_at: string | null;
   product_name: string | null; supplier_names: string[];
 }
 // ---- plan 130 R-i: the audit — every shelf row weighed against the evidence, read only ------------
@@ -180,8 +190,20 @@ export interface AuditRow {
   /** Units from such items the seller counted since, left out of the doubt. */
   counted_units: number;
 }
+/** One stock receipt a quantity write sent, with Landau's reply (plan 140). */
+export interface StockReceiptRecorded {
+  key: string; applied: number; shortfall: number;
+  /** What the POST answer said; false for a key-read settlement. */
+  replayed: boolean;
+  /** How the outcome was settled: the server's reply, or reading the key back after a lost one. */
+  by?: 'reply' | 'key read';
+}
 /** A quantity import's write onto a shelf row: the units it moved there (PI-19). */
-export interface UnitTransfer { item_id: number; job_id: number; at: string; name: string; code: string; qty: number }
+export interface UnitTransfer {
+  item_id: number; job_id: number; at: string; name: string; code: string; qty: number;
+  /** The receipts behind these units (plan 140); null for a write from before that build. */
+  receipts?: StockReceiptRecorded[] | null;
+}
 /** The seller's word that a row's stock was counted after these transfers (PI-19), still standing. */
 export interface UnitCount {
   id: number; stock_id: string;
