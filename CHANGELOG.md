@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A receipt key read takes only Landau's absence as no receipt; `store not found` or a missing route is now an error. @vhidvz
+- On another store, a key read Landau refuses leaves the receipt's intent open, as an unreadable shelf there does. @vhidvz
+
 ## [1.2.1] - 2026-12-12
 
 ### Added

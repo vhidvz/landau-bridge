@@ -2642,50 +2642,62 @@ mod tests {
     /// Plan 140's fresh review (HIGH): a base-key read that **failed** proves neither that the
     /// base record exists nor that it does not. Sending the suffixed receipt on it would be a new
     /// transfer into a pair possibly already on the shelf in another shape; so nothing is sent,
-    /// no intent is left, and the item is held for the next run to ask again.
+    /// no intent is left, and the item is held for the next run to ask again. A `404 store not
+    /// found` is such an answer too: it is about the store, not the key.
     #[tokio::test]
     async fn a_split_line_whose_base_key_cannot_be_read_is_not_sent() {
-        let db = Db::in_memory().unwrap();
-        let (_, w) = proven_qty(&db, "p1", 3);
-        let inv = invoice(&db, "9401");
-        let lines = vec![(inv, "C1".to_string())];
-        let receipts = vec![crate::jobs::planner::PlannedReceipt {
-            key: "barezpakhsh:9401:C1:1".into(),
-            invoice_id: inv,
-            number: "9401".into(),
-            code: "C1".into(),
-            line: Some("1".into()),
-            qty: 3,
-        }];
-        let (url, seen) = stub::serve(|r| {
-            if r.method == "GET" && r.path.starts_with("/career/stocks/receipts/") {
-                Reply::Status(503, r#"{"message":"slow down"}"#.into())
-            } else if r.method == "GET" {
-                Reply::Status(200, page(&[row_json("s1", "p1", 0, 5_000)]))
-            } else {
-                Reply::Status(500, "{}".into())
-            }
-        });
-        let client = LandauClient::new(&url, "apt-test").unwrap();
-        let e = writer(&client, &db)
-            .import(
-                &w,
-                &quantity(&lines, &receipts),
-                &mut vec![shelf_row("s1", "p1", 0, 5_000)],
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(e, BridgeError::LandauRejected { status: 503, .. }),
-            "{e:?}"
-        );
-        assert!(
-            stub::writes(&seen).is_empty(),
-            "nothing sent: {:?}",
-            stub::lines(&seen)
-        );
-        assert!(db.open_intents().unwrap().is_empty(), "no intent to settle");
-        assert!(db.imported_lines().unwrap().is_empty());
+        for (status, reply) in [
+            (503, r#"{"message":"slow down"}"#),
+            (
+                404,
+                r#"{"name":"HttpException","message":"store not found"}"#,
+            ),
+        ] {
+            let db = Db::in_memory().unwrap();
+            let (_, w) = proven_qty(&db, "p1", 3);
+            let inv = invoice(&db, "9401");
+            let lines = vec![(inv, "C1".to_string())];
+            let receipts = vec![crate::jobs::planner::PlannedReceipt {
+                key: "barezpakhsh:9401:C1:1".into(),
+                invoice_id: inv,
+                number: "9401".into(),
+                code: "C1".into(),
+                line: Some("1".into()),
+                qty: 3,
+            }];
+            let (url, seen) = stub::serve(move |r| {
+                if r.method == "GET" && r.path.starts_with("/career/stocks/receipts/") {
+                    Reply::Status(status, reply.into())
+                } else if r.method == "GET" {
+                    Reply::Status(200, page(&[row_json("s1", "p1", 0, 5_000)]))
+                } else {
+                    Reply::Status(500, "{}".into())
+                }
+            });
+            let client = LandauClient::new(&url, "apt-test").unwrap();
+            let e = writer(&client, &db)
+                .import(
+                    &w,
+                    &quantity(&lines, &receipts),
+                    &mut vec![shelf_row("s1", "p1", 0, 5_000)],
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(e, BridgeError::LandauRejected { status: s, .. } if s == status),
+                "{status}: {e:?}"
+            );
+            assert!(
+                stub::writes(&seen).is_empty(),
+                "{status}: nothing sent: {:?}",
+                stub::lines(&seen)
+            );
+            assert!(
+                db.open_intents().unwrap().is_empty(),
+                "{status}: no intent to settle"
+            );
+            assert!(db.imported_lines().unwrap().is_empty());
+        }
     }
 
     /// A key that already carries another transfer (a correction, or a return reissued under one

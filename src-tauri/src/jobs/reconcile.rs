@@ -169,9 +169,12 @@ pub async fn reconcile_with(
                 Some(key) => {
                     let found = match crate::landau::receipts::get(landau, key, &i.store).await {
                         Ok(found) => found,
-                        Err(e) if transient(&e) => {
+                        Err(e) if transient(&e) || (store != job_store && out_of_reach(&e)) => {
                             // L-5: one transient gateway error must not fail the whole job; this
-                            // intent and its lines stay held for the next run.
+                            // intent and its lines stay held for the next run. Another store the
+                            // key read no longer reaches (`403`, or `404 store not found` — the
+                            // shelf read there answers an empty page, never the refusal) is held
+                            // the same way, as an unreadable shelf there is.
                             ctx.warn(
                                 "PREFLIGHT",
                                 e.kind(),
@@ -254,8 +257,9 @@ pub async fn reconcile_with(
                             };
                             entry.3 = found;
                         }
-                        // L-5: the confirming read never answered — leave the intent open.
-                        Err(e) if transient(&e) => {
+                        // L-5: the confirming read never answered, or another store's read is
+                        // out of reach — leave the intent open.
+                        Err(e) if transient(&e) || (store != job_store && out_of_reach(&e)) => {
                             leave_open.insert(entry.0.id);
                         }
                         Err(e) => return Err(e),
@@ -1619,6 +1623,64 @@ mod tests {
             status::OPEN,
             "left open for the next run"
         );
+    }
+
+    /// A key read that Landau answers about the store (`404 store not found`, a store gone while a
+    /// receipt was in flight) says nothing of the receipt. On another store it leaves the intent
+    /// open and the job goes on, as an unreadable shelf there does; on the job's own store it
+    /// stops the job. Landau's shelf read never checks the store, so it answers an empty page
+    /// and only the key read meets the refusal.
+    #[tokio::test]
+    async fn a_receipt_key_read_refused_for_another_store_leaves_its_intent_open() {
+        let db = Db::in_memory().unwrap();
+        let ctx = ctx(db);
+        let snap = RowState::of(&row("s1", 3, 900), place::LIVE);
+        let open = |store: &str, key: &str| {
+            ctx.db
+                .open_intent(&NewIntent {
+                    job_id: ctx.job_id,
+                    kind: "IMPORT",
+                    store,
+                    product: "p1",
+                    authenticity: "ORIGINAL",
+                    verb: "RECEIPT",
+                    snapshot: &snap,
+                    target_inventory: Some(5),
+                    target_cost: 900,
+                    items: &[1],
+                    lines: &[],
+                    receipt_key: Some(key),
+                })
+                .unwrap()
+        };
+        let elsewhere = open("old-store", "barezpakhsh:7300:C1");
+        let (url, _seen) = stub::serve(|r| {
+            if r.path.starts_with("/career/stocks/receipts/") {
+                Reply::Status(
+                    404,
+                    r#"{"name":"HttpException","message":"store not found"}"#.into(),
+                )
+            } else {
+                Reply::Status(200, page(&[]))
+            }
+        });
+        let client = LandauClient::new(&url, "apt-test").unwrap();
+        reconcile_with(&ctx, &client, "store", Duration::ZERO)
+            .await
+            .expect("another store's refused key read does not fail this job");
+        assert_eq!(
+            ctx.db.intent(elsewhere).unwrap().unwrap().status,
+            status::OPEN
+        );
+        let here = open("store", "barezpakhsh:7301:C1");
+        let e = reconcile_with(&ctx, &client, "store", Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, BridgeError::LandauRejected { status: 404, .. }),
+            "{e:?}"
+        );
+        assert_eq!(ctx.db.intent(here).unwrap().unwrap().status, status::OPEN);
     }
 
     /// A **pure** restore changes no value (plan 140 R-5): the row back on the live shelf holding
