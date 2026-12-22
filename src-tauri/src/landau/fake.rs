@@ -356,7 +356,11 @@ fn answer(state: &Arc<Mutex<State>>, req: &Req) -> Reply {
             let key = decoded_segment(rest.split('?').next().unwrap_or(rest));
             match s.receipts.iter().find(|r| r.key == key) {
                 Some(r) => ok(receipt_value(r)),
-                None => status(404, "no receipt carries this key in this store"),
+                None => refusal(
+                    crate::landau::receipts::RECEIPT_NOT_FOUND,
+                    404,
+                    crate::landau::receipts::NO_RECEIPT,
+                ),
             }
         }
         ("POST", p) if p.starts_with("/career/stocks/") && p.ends_with("/receipts") => {

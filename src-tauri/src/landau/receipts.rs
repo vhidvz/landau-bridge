@@ -411,6 +411,11 @@ async fn settle_by_key(
     ReceiptSend::Unknown(last)
 }
 
+/// The code Landau's key read gives its absence (R-8: `StockReceiptRefusal.RECEIPT_NOT_FOUND`).
+pub const RECEIPT_NOT_FOUND: &str = "receipt_not_found";
+/// The absence's sentence. A Landau from before the code answers it as a plain assertion.
+pub const NO_RECEIPT: &str = "no receipt carries this key in this store";
+
 /// `GET /career/stocks/receipts/:key?store=` — the transfer a key names in one store. `Ok(None)` is
 /// the route's own "no receipt carries this key in this store"; any other failure is an error.
 pub async fn get(
@@ -447,12 +452,14 @@ pub async fn get(
                 body: "not a stock receipt record".into(),
             });
     }
-    // The key-read route's only 404 is its own absence assertion
-    // (`stock-receipts.service.ts`: `assertion(found?.props, 'no receipt carries this key in
-    // this store', NOT_FOUND)`). Matching the English sentence made a rewording — a restated
-    // string between two repos — a fatal preflight error, so any 404 here is read as the same
-    // answer: this store holds no receipt under the key.
-    if status == 404 {
+    // Only the route's own absence says the key is free. The same route checks the store first
+    // and answers `404 store not found` for a store it does not hold, and a gateway or proxy
+    // answers 404 for a route it lacks; neither says anything about the key. Reading them as
+    // absence would settle an intent as not landed, or clear a split pair's base key, on an
+    // answer about something else, so they stay errors. The code is the contract; the sentence
+    // is the answer of a Landau from before it.
+    if status == 404 && (code.as_deref() == Some(RECEIPT_NOT_FOUND) || message.contains(NO_RECEIPT))
+    {
         return Ok(None);
     }
     Err(rejected(status, code.as_deref(), &message))
@@ -644,16 +651,54 @@ mod tests {
         assert_eq!(gets, 1);
     }
 
-    /// The key-read route's only 404 is its own absence assertion; another wording (a restated
-    /// string between two repos) must not turn "no receipt here" into a fatal preflight error.
+    /// The key read has more than one 404: Landau checks the store before the key
+    /// (`assertCoversStore`'s `store not found`), and a gateway or proxy answers one for a route
+    /// it lacks. Neither says anything about the key, so neither may read as "no receipt here".
     #[tokio::test]
-    async fn a_404_with_another_wording_is_still_absence() {
-        let (url, _seen) = stub::serve(|r| match r.method.as_str() {
-            "GET" => Reply::Status(404, r#"{"message":"stock not found"}"#.into()),
-            _ => Reply::Status(500, "{}".into()),
+    async fn a_404_that_is_not_the_absence_is_an_error() {
+        for reply in [
+            r#"{"name":"HttpException","message":"store not found"}"#,
+            r#"{"message":"store not found","statusCode":404}"#,
+            r#"{"message":"Cannot GET /career/stocks/receipts/s%3A1%3AC1","error":"Not Found","statusCode":404}"#,
+            "<html>404 Not Found</html>",
+        ] {
+            let (url, _seen) = stub::serve(move |_: &Req| Reply::Status(404, reply.into()));
+            let client = LandauClient::new(&url, "apt-test").unwrap();
+            match get(&client, "s:1:C1", "store").await {
+                Err(BridgeError::LandauRejected { status: 404, .. }) => {}
+                other => panic!("{reply}: {other:?}"),
+            }
+        }
+    }
+
+    /// Landau's absence carries its own code (R-8), and the code decides whatever the sentence
+    /// beside it says.
+    #[tokio::test]
+    async fn the_absence_code_is_no_receipt() {
+        let (url, _seen) = stub::serve(|_: &Req| {
+            Reply::Status(
+                404,
+                r#"{"name":"receipt_not_found","message":"reworded"}"#.into(),
+            )
         });
         let client = LandauClient::new(&url, "apt-test").unwrap();
         assert_eq!(get(&client, "s:1:C1", "store").await.unwrap(), None);
+    }
+
+    /// A Landau from before that code answers the absence as a plain assertion, so its sentence
+    /// is the absence there. The literal is pinned here because it is restated between two repos.
+    #[tokio::test]
+    async fn the_absence_sentence_without_its_code_is_no_receipt() {
+        let (url, _seen) = stub::serve(|_: &Req| {
+            Reply::Status(
+                404,
+                r#"{"name":"HttpException","message":"no receipt carries this key in this store"}"#
+                    .into(),
+            )
+        });
+        let client = LandauClient::new(&url, "apt-test").unwrap();
+        assert_eq!(get(&client, "s:1:C1", "store").await.unwrap(), None);
+        assert_eq!(NO_RECEIPT, "no receipt carries this key in this store");
     }
 
     /// A conflict whose key has no record stays a refusal — it is not a lost reply, and nothing
